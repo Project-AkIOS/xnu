@@ -2072,6 +2072,11 @@ filt_wlupdate(struct kqworkloop *kqwl, struct knote *kn,
 	uint64_t udata = 0;
 	struct turnstile *ts = TURNSTILE_NULL;
 
+	if (op == FILT_WLTOUCH && (kev->fflags & NOTE_WL_DISCOVER_ONLY)) {
+		/* (AkIOS, as Apple's iOS 27 kernel) a discovery-only update of an existing knote is ignored */
+		return EJUSTRETURN;
+	}
+
 	filt_wllock(kqwl);
 
 again:
@@ -2166,19 +2171,9 @@ again:
 			 * debugging a lot.
 			 */
 			kn->kn_sfflags &= ~NOTE_WL_UPDATES_MASK;
-			if (kev->fflags & NOTE_WL_DISCOVER_ONLY) {
-				/*
-				 * (AkIOS 11-27) iOS 27's discovery of a queue owner: ownership moves (phase 2), the knote
-				 * is not woken. A waiter's knote keeps waiting; any other keeps what it was. Without this the
-				 * owner, waiting on this workloop itself, was woken early, left dispatch_sync while its
-				 * waiter was still linked, and the next drainer spun on the stale link (locationd).
-				 */
-				kn->kn_sfflags |= kev->fflags & NOTE_WL_UPDATES_MASK;
-			} else {
-				kn->kn_sfflags |= kev->fflags;
-				if (kev->fflags & NOTE_WL_SYNC_WAKE) {
-					needs_wake = (kn->kn_thread != THREAD_NULL);
-				}
+			kn->kn_sfflags |= kev->fflags;
+			if (kev->fflags & NOTE_WL_SYNC_WAKE) {
+				needs_wake = (kn->kn_thread != THREAD_NULL);
 			}
 		} else if (op == FILT_WLDROP) {
 			if ((kn->kn_sfflags & (NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)) ==
@@ -2471,6 +2466,12 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
 			error = EINVAL;
 			goto out;
 		}
+		/* (AkIOS, as Apple's iOS 27 kernel) a discovery-only knote: with DISCOVER_OWNER, without a QoS */
+		if ((kn->kn_sfflags & (NOTE_WL_DISCOVER_ONLY | NOTE_WL_DISCOVER_OWNER)) == NOTE_WL_DISCOVER_ONLY ||
+		    ((kn->kn_sfflags & NOTE_WL_DISCOVER_ONLY) && kn->kn_qos != 0)) {
+			error = EINVAL;
+			goto out;
+		}
 		break;
 
 	case NOTE_WL_SYNC_IPC:
@@ -2478,7 +2479,7 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
 			error = EINVAL;
 			goto out;
 		}
-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
+		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_ONLY)) {
 			error = EINVAL;
 			goto out;
 		}
@@ -2666,6 +2667,9 @@ filt_wlvalidate_kev_flags(struct knote *kn, struct kevent_qos_s *kev,
 	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
 		return EINVAL;
 	}
+	if ((kev->fflags & NOTE_WL_DISCOVER_ONLY) && (kev->flags & EV_DELETE)) {
+		return EINVAL;  /* (AkIOS, as Apple's) */
+	}
 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
 		if (kev->flags & EV_DELETE) {
 			return EINVAL;
@@ -2735,6 +2739,10 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
 	} else {
 		error = filt_wlupdate(kqwl, kn, kev, qos_index, FILT_WLTOUCH);
 		filt_wlremember_last_update(kn, kev, error);
+		if (error == EJUSTRETURN) {
+			/* (AkIOS, as Apple's) a discovery-only update of an existing knote: nothing to do, no error */
+			return 0;
+		}
 	}
 	if (error == EPREEMPTDISABLED) {
 		error = 0;
@@ -2750,10 +2758,6 @@ out:
 		kev->flags |= EV_ERROR;
 		kev->data = error;
 		return result;
-	}
-	if (command == NOTE_WL_SYNC_WAIT && (kn->kn_sfflags & NOTE_WL_DISCOVER_ONLY)) {
-		/* (AkIOS 11-27) a knote made by a discovery only (NOTE_WL_DISCOVER_ONLY) is no early wake: wait */
-		kn->kn_sfflags &= ~(NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_ONLY);
 	}
 	if (command == NOTE_WL_SYNC_WAIT && !(kn->kn_sfflags & NOTE_WL_SYNC_WAKE)) {
 		return kevent_register_wait_prepare(kn, kev, result);

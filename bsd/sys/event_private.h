@@ -270,14 +270,15 @@ typedef uint64_t kqueue_id_t;
 #define NOTE_WL_DISCOVER_OWNER   0x00000080
 #define NOTE_WL_IGNORE_ESTALE    0x00000100
 /*
- * AkIOS (11-27): 0x200, used by iOS 27's libdispatch (_dispatch_event_loop_wait_for_ownership, fflags 0x388) and not
- * in xnu-12377: a SYNC_WAKE | DISCOVER_OWNER that names the owner of a queue under the workloop, a thread that may
- * itself be in a SYNC_WAIT on the same workloop. It moves ownership (and priority) only: it must not wake that waiter,
- * nor stand as an early wake for a SYNC_WAIT that comes later. Apple's name is not public; the meaning is read from
- * libdispatch's use and from what goes wrong without it (kern_event.c, filt_wlupdate / filt_wltouch).
+ * AkIOS: 0x200, used by iOS 27's libdispatch (_dispatch_event_loop_wait_for_ownership: SYNC_WAKE | DISCOVER_OWNER |
+ * IGNORE_ESTALE | 0x200) and not in xnu-12377. Semantics as in Apple's macOS 27.2.1 kernel (kernel.release.t8112 of
+ * KDK 26B131: filt_wlvalidate_kev_flags, filt_wlattach, filt_wlupdate, filt_wltouch): the update applies only when it
+ * makes the knote. On an existing knote it is ignored entirely (no ownership move, no wake, no flag change); it needs
+ * NOTE_WL_DISCOVER_OWNER and a zero QoS, and is refused with EV_DELETE and on SYNC_IPC knotes. Apple's name is not
+ * public.
  */
 #define NOTE_WL_DISCOVER_ONLY    0x00000200
-#define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
+#define NOTE_WL_UPDATES_MASK     0x000003f0 /* Mask of all the [in] updates above (0x200: AkIOS, as Apple's) */
 
 #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
 
