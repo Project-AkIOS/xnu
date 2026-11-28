@@ -1190,6 +1190,31 @@ IOGPUDeviceUserClient::releaseResource(struct resource *r)
 	IOFree(r, sizeof(*r));
 }
 
+/*
+ * (11-28) A pageable buffer's pages written back from the processors' caches to memory: the VM zero-fills a fresh page
+ * (and decompresses a paged-out one) through the cached physical aperture, and the GPU does not snoop the caches -- it
+ * read what the page held before (black and stale tiles in new frames). Done each time such memory is wired for it.
+ */
+extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
+
+static void
+cleanForGPU(IOMemoryDescriptor *md, uint64_t len)
+{
+	for (uint64_t off = 0; off < len;) {
+		IOByteCount piece = 0;
+		addr64_t phys = md->getPhysicalSegment(off, &piece, kIOMemoryMapperNone);
+
+		if (phys == 0 || piece == 0) {
+			break;
+		}
+		if (piece > len - off) {
+			piece = len - off;
+		}
+		flush_dcache((vm_offset_t)phys, (unsigned)piece, TRUE);
+		off += piece;
+	}
+}
+
 IOReturn
 IOGPUDeviceUserClient::s_new_resource(OSObject *target, void *reference, IOExternalMethodArguments *args)
 {
@@ -1270,6 +1295,7 @@ IOGPUDeviceUserClient::s_new_resource(OSObject *target, void *reference, IOExter
 			break;
 		} else {
 			r->prepared = true;
+			cleanForGPU(md, size);
 		}
 		r->map = md->createMappingInTask(me->fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
 		if (r->map == NULL) {
@@ -1706,6 +1732,7 @@ IOGPUDeviceUserClient::restore(struct resource *r, uint32_t *old)
 		return false;
 	}
 	r->prepared = true;
+	cleanForGPU(r->memory, r->gpuLength);
 	if (!fGPU->mapIntoAddressSpace(fAS, r->gpuBase, r->memory, 0, r->gpuLength, r->gpuFlags)) {
 		IOLog("IOGPU: a purgeable resource at 0x%llx could not be mapped again\n", r->gpuBase);
 		r->memory->complete();
