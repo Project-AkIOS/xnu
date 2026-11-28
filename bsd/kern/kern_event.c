@@ -9832,3 +9832,149 @@ SYSCTL_PROC(_kern_kevent, OID_AUTO, bound_id,
     "get the ID of the bound kqueue");
 
 #endif /* DEVELOPMENT || DEBUG */
+
+/*
+ * (AkIOS 11-28) Where a process's events stand, printed with ustacks (osfmk/arm64/user_exception_trace.c): its
+ * workqueue (threads, idle, requests), its workq kqueue and every workloop -- the thread request's state, the owner,
+ * and how many knotes are queued (fired, waiting for a servicer). For daemons whose Mach queues fill while all their
+ * threads are parked (logd, notifyd).
+ */
+void kevent_dump_proc(void *p);
+void
+kevent_dump_proc(void *pv)
+{
+	proc_t p = (proc_t)pv;
+	struct filedesc *fdp = &p->p_fd;
+	struct workqueue *wq = proc_get_wqptr(p);
+	struct {
+		kqueue_id_t id;
+		uint64_t owner;
+		uint16_t state;
+		uint8_t tr_state, tr_flags, tr_qos, tr_kq_qos;
+		uint16_t queued, suppressed;
+	} wl[24];
+	unsigned nwl = 0, more = 0;
+
+	if (wq != NULL) {
+		printf("kevents: %s[%d] workq: %u threads, %u idle, %u scheduled (%u constrained), %u requests, "
+		    "flags 0x%x, %u creations, %u fulfilled\n", proc_best_name(p), proc_getpid(p), wq->wq_nthreads,
+		    wq->wq_thidlecount, wq->wq_threads_scheduled, wq->wq_constrained_threads_scheduled, wq->wq_reqcount,
+		    (unsigned)os_atomic_load(&wq->wq_flags, relaxed), wq->wq_creations, wq->wq_fulfilled);
+	}
+	if (fdp->fd_wqkqueue != NULL) {
+		struct kqworkq *kqwq = fdp->fd_wqkqueue;
+		char line[400];
+		int at = 0;
+
+		kqlock(kqwq);
+		for (int i = 0; i < KQWQ_NBUCKETS; i++) {
+			struct knote *kn;
+			unsigned q = 0;
+
+			TAILQ_FOREACH(kn, &kqwq->kqwq_queue[i], kn_tqe) {
+				q++;
+			}
+			if (q != 0 || kqwq->kqwq_request[i].tr_state != WORKQ_TR_STATE_IDLE) {
+				at += snprintf(line + at, sizeof(line) - at, " [qos%d: %u queued, request %u]", i + 1, q,
+				    kqwq->kqwq_request[i].tr_state);
+				if (at >= (int)sizeof(line) - 40) {
+					break;
+				}
+			}
+		}
+		kqunlock(kqwq);
+		printf("kevents: %s[%d] workq kqueue state 0x%x:%s\n", proc_best_name(p), proc_getpid(p),
+		    kqwq->kqwq_state, at ? line : " nothing queued");
+	}
+	kqhash_lock(fdp);
+	for (unsigned b = 0; fdp->fd_kqhash != NULL && b <= fdp->fd_kqhashmask; b++) {
+		struct kqworkloop *kqwl;
+
+		LIST_FOREACH(kqwl, &fdp->fd_kqhash[b], kqwl_hashlink) {
+			struct knote *kn;
+
+			if (nwl == sizeof(wl) / sizeof(wl[0])) {
+				more++;
+				continue;
+			}
+			kqlock(kqwl);
+			wl[nwl].id = kqwl->kqwl_dynamicid;
+			wl[nwl].owner = kqwl->kqwl_owner ? thread_tid(kqwl->kqwl_owner) : 0;
+			wl[nwl].state = kqwl->kqwl_state;
+			wl[nwl].tr_state = kqwl->kqwl_request.tr_state;
+			wl[nwl].tr_flags = kqwl->kqwl_request.tr_flags;
+			wl[nwl].tr_qos = kqwl->kqwl_request.tr_qos;
+			wl[nwl].tr_kq_qos = kqwl->kqwl_request.tr_kq_qos_index;
+			wl[nwl].queued = wl[nwl].suppressed = 0;
+			for (int i = 0; i < KQWL_NBUCKETS; i++) {
+				TAILQ_FOREACH(kn, &kqwl->kqwl_queue[i], kn_tqe) {
+					wl[nwl].queued++;
+				}
+			}
+			TAILQ_FOREACH(kn, &kqwl->kqwl_suppressed, kn_tqe) {
+				wl[nwl].suppressed++;
+			}
+			kqunlock(kqwl);
+			nwl++;
+		}
+	}
+	kqhash_unlock(fdp);
+	for (unsigned i = 0; i < nwl; i++) {
+		printf("kevents: %s[%d] workloop 0x%llx: state 0x%x, request state %u flags 0x%x qos %u/%u, owner 0x%llx, "
+		    "%u queued, %u suppressed\n", proc_best_name(p), proc_getpid(p), (unsigned long long)wl[i].id, wl[i].state,
+		    wl[i].tr_state, wl[i].tr_flags, wl[i].tr_qos, wl[i].tr_kq_qos, (unsigned long long)wl[i].owner,
+		    wl[i].queued, wl[i].suppressed);
+	}
+	if (more) {
+		printf("kevents: %s[%d] and %u more workloops\n", proc_best_name(p), proc_getpid(p), more);
+	}
+
+	/* the workloop sync knotes (dispatch_sync waiters and their wakes): which workloop, which queue, who waits */
+	struct {
+		kqueue_id_t wl;
+		uint64_t owner, ident, waiter, ext[4];
+		uint32_t sfflags, fflags;
+		int64_t error;
+	} sk[24];
+	unsigned nsk = 0, skmore = 0;
+
+	knhash_lock(fdp);
+	for (u_long b = 0; fdp->fd_knhash != NULL && b <= fdp->fd_knhashmask; b++) {
+		struct knote *kn;
+
+		SLIST_FOREACH(kn, &fdp->fd_knhash[b], kn_link) {
+			struct kqueue *kq = knote_get_kq(kn);
+			struct kqworkloop *kqwl;
+
+			if (kn->kn_filter != EVFILT_WORKLOOP || !(kq->kq_state & KQ_WORKLOOP) ||
+			    !(kn->kn_sfflags & (NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE))) {
+				continue;
+			}
+			if (nsk == sizeof(sk) / sizeof(sk[0])) {
+				skmore++;
+				continue;
+			}
+			kqwl = (struct kqworkloop *)kq;
+			sk[nsk].wl = kqwl->kqwl_dynamicid;
+			sk[nsk].owner = kqwl->kqwl_owner ? thread_tid(kqwl->kqwl_owner) : 0;
+			sk[nsk].ident = kn->kn_id;
+			sk[nsk].waiter = kn->kn_thread ? thread_tid(kn->kn_thread) : 0;
+			sk[nsk].sfflags = kn->kn_sfflags;
+			sk[nsk].fflags = kn->kn_fflags;
+			sk[nsk].error = kn->kn_sdata;
+			memcpy(sk[nsk].ext, kn->kn_ext, sizeof(sk[nsk].ext));
+			nsk++;
+		}
+	}
+	knhash_unlock(fdp);
+	for (unsigned i = 0; i < nsk; i++) {
+		printf("kevents: %s[%d] sync knote on workloop 0x%llx (owner 0x%llx): queue 0x%llx, sfflags 0x%x, waiter 0x%llx; "
+		    "last update fflags 0x%x error %lld ext %llx %llx %llx %llx\n", proc_best_name(p), proc_getpid(p),
+		    (unsigned long long)sk[i].wl, (unsigned long long)sk[i].owner, (unsigned long long)sk[i].ident,
+		    sk[i].sfflags, (unsigned long long)sk[i].waiter, sk[i].fflags, (long long)sk[i].error,
+		    sk[i].ext[0], sk[i].ext[1], sk[i].ext[2], sk[i].ext[3]);
+	}
+	if (skmore) {
+		printf("kevents: %s[%d] and %u more sync knotes\n", proc_best_name(p), proc_getpid(p), skmore);
+	}
+}

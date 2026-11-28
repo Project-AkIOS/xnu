@@ -1521,6 +1521,18 @@ abort_with_payload_internal(proc_t p,
 	os_reason_t exit_reason = OS_REASON_NULL;
 	kern_return_t kr = KERN_SUCCESS;
 
+	{
+		/* (AkIOS 11-28) every abort / user fault with its reason: why a daemon reports a fault on itself */
+		char why[128] = "";
+		size_t len = 0;
+
+		if (reason_string != USER_ADDR_NULL) {
+			(void)copyinstr(reason_string, why, sizeof(why), &len);
+		}
+		printf("userfault: %s[%d] %s namespace %u code 0x%llx flags 0x%llx: %s\n", proc_best_name(p), proc_getpid(p),
+		    (internal_flags & OS_REASON_IFLAG_USER_FAULT) ? "fault" : "abort", reason_namespace, reason_code,
+		    reason_flags, why);
+	}
 	if (abort_should_be_throttled(p, reason_namespace, internal_flags)) {
 		return EQFULL;
 	}

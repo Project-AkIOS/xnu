@@ -558,7 +558,10 @@ ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		struct proc *proc = get_bsdtask_info(found[i]);
 
 		if (proc != NULL) {
+			extern void kevent_dump_proc(void *p);
+
 			ustacks_task(found[i], proc);
+			kevent_dump_proc(proc);         /* (11-28) its workqueue, workq kqueue and workloops */
 		}
 		task_deallocate(found[i]);
 	}
