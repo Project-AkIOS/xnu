@@ -148,6 +148,12 @@ public:
 	virtual void freeHardwareQueue(int hq);
 	/* (11-28) the queue's priority class (0 low, 1 normal, 2 high, 3 real-time), from IOGPU's effective priority */
 	virtual void setHardwareQueuePriority(int hq, uint8_t cls) {}
+	/*
+	 * (11-28) every 4 KiB page of [va, va+len) to the one physical page at phys, read-write, the GPU's view updated before
+	 * this returns: an evicted resource's range, so that a use nobody announced reads zeros and its writes go nowhere,
+	 * never a fault. false: not done (the range is then unmapped).
+	 */
+	virtual bool mapScratch(int as, uint64_t va, uint64_t len, uint64_t phys) { return false; }
 	virtual uint64_t submitToHardwareQueue(int hq, uint64_t stream, uint32_t length);
 	virtual uint64_t hardwareQueueReached(int hq);
 	virtual bool hardwareQueueFaulted(int hq, uint64_t seqno);

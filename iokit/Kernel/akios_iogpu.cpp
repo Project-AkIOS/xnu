@@ -534,7 +534,7 @@ class IOGPUDeviceUserClient : public IOUserClient
 		for (uint32_t i = 0; i < fResourceCount; i++) {
 			struct resource *o = fResources[i];
 
-			if (o != NULL && o != r && o->gpuLength != 0 && !o->evicted && page >= o->gpuBase && page < o->gpuBase + o->gpuLength) {
+			if (o != NULL && o != r && o->gpuLength != 0 && page >= o->gpuBase && page < o->gpuBase + o->gpuLength) {
 				return true;
 			}
 		}
@@ -572,11 +572,13 @@ class IOGPUDeviceUserClient : public IOUserClient
 	/* command queues (selector 6): the id is the index + 1 */
 	enum { kMaxQueues = 64, kMaxNotificationQueues = 64 };
 	/* (11-28) priority/background (selector 26) and QoS (27) kept as IOGPUCommandQueue keeps them (+0x444/0x448/0x450) */
-	struct queue { bool used; int hq; uint32_t nq; uint32_t priority, background, qos; bool prioritySet; } fQueues[kMaxQueues];
+	struct queue { bool used; int hq; uint32_t nq; uint32_t priority, background, qos; bool prioritySet; uint8_t cls; } fQueues[kMaxQueues];
 	IOReturn purgeable(uint32_t id, uint32_t state, uint32_t *old);
 	/* (11-28) the purgeable machinery (fLock held unless said) */
 	uint32_t fSubmitting;           /* submissions between their start and being queued */
 	thread_call_t fEvictCall;       /* tries evicting again while the client is busy on the GPU */
+	IOBufferMemoryDescriptor *fScratch;     /* (11-28) this client's own scratch page for evicted ranges (no sharing) */
+	uint64_t fScratchPhys;
 	static void evictCallback(thread_call_param_t self, thread_call_param_t);
 	void evictVolatile(void);       /* (fLock not held) */
 	bool restore(struct resource *r, uint32_t *old);
@@ -822,6 +824,7 @@ IOGPUDeviceUserClient::free(void)
 		fEvictCall = NULL;
 	}
 	releaseAll();
+	OSSafeReleaseNULL(fScratch);
 	if (fLock != NULL) {
 		IOLockFree(fLock);
 		fLock = NULL;
@@ -1151,8 +1154,8 @@ IOGPUDeviceUserClient::releaseResource(struct resource *r)
 		}
 		r->gpuLength = 0;
 	}
-	/* the GPU's view first (updated before this returns), then the memory (an evicted resource has none) */
-	if (r->gpuLength != 0 && fAS >= 0 && !r->evicted) {
+	/* the GPU's view first (updated before this returns), then the memory (an evicted resource's: the scratch page) */
+	if (r->gpuLength != 0 && fAS >= 0) {
 		/*
 		 * (11-26) the client's own pages sit at their own addresses, and QuartzCore makes buffers over overlapping
 		 * pieces of the same memory: the pages another of its buffers still covers stay mapped (unmapped with
@@ -1814,7 +1817,21 @@ IOGPUDeviceUserClient::evictVolatile(void)
 			left = true;
 			continue;
 		}
-		fGPU->unmapFromAddressSpace(fAS, r->gpuBase, r->gpuLength);
+		/*
+		 * The range onto this client's scratch page rather than left unmapped: a GPU use that no submission announced
+		 * (against Metal's contract for a volatile resource) reads zeros and writes nowhere instead of faulting.
+		 */
+		if (fScratch == NULL) {
+			fScratch = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut |
+			    kIOMemoryPhysicallyContiguous, page_size, page_size);
+			if (fScratch != NULL) {
+				bzero(fScratch->getBytesNoCopy(), page_size);
+				fScratchPhys = fScratch->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+			}
+		}
+		if (fScratch == NULL || fScratchPhys == 0 || !fGPU->mapScratch(fAS, r->gpuBase, r->gpuLength, fScratchPhys)) {
+			fGPU->unmapFromAddressSpace(fAS, r->gpuBase, r->gpuLength);
+		}
 		if (r->prepared) {
 			r->memory->complete();
 			r->prepared = false;
@@ -1893,7 +1910,7 @@ IOGPUDeviceUserClient::s_finish_object_event(OSObject *target, void *reference, 
 
 /*
  * Selector 26 (queue; {priority, background}) -> the priority taken. As IOGPUCommandQueue::set_priority_and_background:
- * priorities 0-2 and 4, 5 (real-time) only with com.apple.private.gpu-realtime... else High (0); background 2 or 3.
+ * priorities 0-2 and 4, 5 (real-time) only with com.apple.private.agx.rt-priority-spi (IOGPUFamily's string) else High (0); background 2 or 3.
  * Kept per queue; our hardware queue's priority was fixed when it was made (a CSF group's: changing it waits on the
  * Mali scheduler's priority update).
  */
@@ -1912,7 +1929,7 @@ IOGPUDeviceUserClient::s_set_priority_and_background(OSObject *target, void *ref
 	if (priority == 3 || priority > 5) {
 		return kIOReturnBadArgument;
 	}
-	if (priority == 5 && !IOTaskHasEntitlement(me->fTask, "com.apple.private.gpu-realtime-priority")) {
+	if (priority == 5 && !IOTaskHasEntitlement(me->fTask, "com.apple.private.agx.rt-priority-spi")) {
 		priority = 0;
 	}
 	if ((background & ~1u) != 2) {
@@ -1954,7 +1971,14 @@ IOGPUDeviceUserClient::applyPriority(uint32_t id)
 	if (eff == 3) {
 		eff = 2;
 	}
-	fGPU->setHardwareQueuePriority(hq, eff == 5 ? 3 : eff == 0 ? 2 : eff == 2 ? 0 : 1);
+	uint8_t cls = (uint8_t)(eff == 5 ? 3 : eff == 0 ? 2 : eff == 2 ? 0 : 1);
+
+	IOLockLock(fLock);
+	if (fQueues[id - 1].used) {
+		fQueues[id - 1].cls = cls;
+	}
+	IOLockUnlock(fLock);
+	fGPU->setHardwareQueuePriority(hq, cls);
 }
 
 /* Selector 27 (queue; {QoS level 0-4}): kept per queue (IOGPUCommandQueue::setQualityOfService) */
@@ -2130,6 +2154,7 @@ IOGPUDeviceUserClient::s_new_command_queue(OSObject *target, void *reference, IO
 			me->fQueues[i].hq = hq;
 			me->fQueues[i].nq = 0;
 			me->fQueues[i].background = 2;
+			me->fQueues[i].cls = 1;         /* (the hardware group's own default) */
 			out[0] = i + 1;
 			out[1] = IOGPU::nextObjectIDs(1);
 			ret = kIOReturnSuccess;
@@ -2468,7 +2493,7 @@ IOGPUDeviceUserClient::submit(uint32_t queueID, const uint8_t *args, uint32_t ar
 		return kIOReturnBadArgument;
 	}
 	IOLockLock(fLock);
-	q = queueID >= 1 && queueID <= kMaxQueues ? fQueues[queueID - 1] : (struct queue){ false, -1, 0 };
+	q = queueID >= 1 && queueID <= kMaxQueues ? fQueues[queueID - 1] : (struct queue){ .used = false, .hq = -1 };
 	if (q.used && q.nq != 0) {
 		fSubmitting++;          /* (11-28: no eviction while a submission is under way) */
 	}
@@ -2481,9 +2506,26 @@ IOGPUDeviceUserClient::submit(uint32_t queueID, const uint8_t *args, uint32_t ar
 	 * setting is 3 may not use the GPU while its app is not in the foreground (RunningBoard denies it the GPU:
 	 * task_is_gpu_denied): its buffers complete with an error at once, as Apple's queue in its error state.
 	 */
-	bool denied = q.background == 3 && task_is_gpu_denied(current_task());
+	bool gpuDenied = task_is_gpu_denied(current_task());
+	bool denied = q.background == 3 && gpuDenied;
 	if (denied) {
 		q.hq = -1;
+	} else {
+		/*
+		 * (11-28) the effective priority at every submission (IOGPUCommandQueue::updatePriority): an app's change of
+		 * role (RunningBoard's GPU denial) reaches the hardware queue with its next work, set or not. Unset: normal (1).
+		 */
+		uint32_t eff = gpuDenied ? q.background : (q.prioritySet ? q.priority : 1);
+		uint8_t cls = (uint8_t)(eff == 5 ? 3 : eff == 0 ? 2 : (eff == 2 || eff == 3) ? 0 : 1);
+
+		if (cls != q.cls) {
+			IOLockLock(fLock);
+			if (queueID >= 1 && queueID <= kMaxQueues && fQueues[queueID - 1].used) {
+				fQueues[queueID - 1].cls = cls;
+			}
+			IOLockUnlock(fLock);
+			fGPU->setHardwareQueuePriority(q.hq, cls);
+		}
 	}
 	fGPU->lockSubmissions();
 	nq = fNQueues[q.nq - 1].queue;

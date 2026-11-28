@@ -198,6 +198,7 @@ public:
 	virtual void unmapFromAddressSpace(int as, uint64_t va, uint64_t len) APPLE_KEXT_OVERRIDE;
 	virtual int newHardwareQueue(int as, uint8_t priority) APPLE_KEXT_OVERRIDE;
 	virtual void setHardwareQueuePriority(int hq, uint8_t cls) APPLE_KEXT_OVERRIDE;
+	virtual bool mapScratch(int as, uint64_t va, uint64_t len, uint64_t phys) APPLE_KEXT_OVERRIDE;
 	virtual void freeHardwareQueue(int hq) APPLE_KEXT_OVERRIDE;
 	virtual uint64_t submitToHardwareQueue(int hq, uint64_t stream, uint32_t length) APPLE_KEXT_OVERRIDE;
 	virtual uint64_t hardwareQueueReached(int hq) APPLE_KEXT_OVERRIDE;
@@ -399,10 +400,42 @@ HakiosGPU::newHardwareQueue(int as, uint8_t priority)
 
 extern "C" void akita_mali_group_class(int g, unsigned int cls);
 
+/* (11-28) see IOGPU::mapScratch: the PTEs replaced in place (no window without a mapping), then the TLBs flushed */
+bool
+HakiosGPU::mapScratch(int as, uint64_t va, uint64_t len, uint64_t phys)
+{
+	bool ok = true;
+
+	if ((va | len | phys) & 0xfff) {
+		return false;
+	}
+	IOLockLock(gLock);
+	for (uint64_t off = 0; ok && off < len; off += 0x1000) {
+		ok = akita_mali_vm_map(as, va + off, phys, 0);
+	}
+	if (!ok) {
+		akita_mali_vm_unmap(as, va, len);
+	}
+	akita_mali_vm_flush(as);        /* at once: the real pages are unwired after this */
+	IOLockUnlock(gLock);
+	return ok;
+}
+
 /* (11-28) the CSG group's priority class: used when the group next starts in a slot */
 void
 HakiosGPU::setHardwareQueuePriority(int hq, uint8_t cls)
 {
+	static int enabled = -1;
+
+	if (enabled < 0) {                      /* boot-arg iogpu_prio=0: every group keeps the default class */
+		uint32_t v = 1;
+
+		PE_parse_boot_argn("iogpu_prio", &v, sizeof(v));
+		enabled = v != 0;
+	}
+	if (!enabled) {
+		return;
+	}
 	IOLockLock(gLock);
 	akita_mali_group_class(hq, cls);
 	IOLockUnlock(gLock);

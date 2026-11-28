@@ -2126,50 +2126,118 @@ slot_stop(unsigned int s)
 }
 
 /*
- * (11-28) The CSG priority for group G starting in slot S: by its IOGPU priority class first, then by slot as before
- * (class 1 -- every group until a queue is told otherwise -- in slot s gets 15 - s, exactly what it had), and never the
- * same as a resident group's (equal priorities had the firmware hand the endpoints out in pieces and deadlock). A
- * group's class reaches the hardware the next time it is started in a slot (no endpoint-config request while running).
+ * (11-28) CSG priorities: every resident group ranked by its IOGPU priority class (3 real-time, 2 high, 1 normal --
+ * every group until a queue is told otherwise --, 0 low), then by slot, and given 15, 14, 13, ... in that order: all
+ * different (equal priorities had the firmware hand the endpoints out in pieces and deadlock), the first slot first
+ * among equals as before. START (or -1) is a slot group G is about to start in, ranked with them.
  */
-static unsigned int
-slot_priority(unsigned int s, unsigned int g)
+static void
+rank_slots(int start, unsigned int g, int8_t want[CSG_SLOTS])
 {
-	static const int base[4] = { 7, 15, 15, 15 };   /* low groups below every normal one; high/real-time above by rank */
-	unsigned int cls = groups[g].cls > 3 ? 1 : groups[g].cls;
-	int want = cls == 1 ? 15 - (int)s : cls == 0 ? base[0] - (int)s : base[cls];
-	bool used[16] = { false };
+	unsigned int order[CSG_SLOTS], n = 0;
 
-	for (unsigned int o = 0; o < CSG_SLOTS; o++) {
-		if (o != s && slot_group[o] != 0 && slots[o].prio >= 0) {
-			used[slots[o].prio] = true;
+	for (unsigned int s = 0; s < CSG_SLOTS; s++) {
+		want[s] = -1;
+		if ((int)s == start || (slot_group[s] != 0 && slots[s].prio >= 0)) {
+			order[n++] = s;
 		}
 	}
-	if (want < 0) {
-		want = 0;
-	}
-	for (int d = 0; d < 16; d++) {          /* the nearest free value: below first (a newcomer does not jump a peer), then above */
-		if (want - d >= 0 && !used[want - d]) {
-			return (unsigned int)(want - d);
+	/*
+	 * Every group of the default class: exactly the old values, 15 - slot -- nothing of a running group changes when
+	 * another starts (11-28: re-ranking densely at each start sent endpoint-config requests to running groups during
+	 * ordinary drawing, and SpringBoard's blurred panels came out black).
+	 */
+	{
+		bool all_normal = true;
+
+		for (unsigned int i = 0; i < n; i++) {
+			unsigned int c = (int)order[i] == start ? groups[g].cls : groups[slot_group[order[i]] - 1].cls;
+
+			all_normal &= c == 1;
 		}
-		if (want + d <= 15 && !used[want + d]) {
-			return (unsigned int)(want + d);
+		if (all_normal) {
+			for (unsigned int i = 0; i < n; i++) {
+				want[order[i]] = (int8_t)(15 - order[i]);
+			}
+			return;
 		}
 	}
-	return 15 - s;
+	for (unsigned int i = 1; i < n; i++) {          /* (insertion sort: class down, slot up) */
+		for (unsigned int j = i; j > 0; j--) {
+			unsigned int a = order[j - 1], b = order[j];
+			unsigned int ca = (int)a == start ? groups[g].cls : groups[slot_group[a] - 1].cls;
+			unsigned int cb = (int)b == start ? groups[g].cls : groups[slot_group[b] - 1].cls;
+
+			if (ca > cb || (ca == cb && a < b)) {
+				break;
+			}
+			order[j - 1] = b;
+			order[j] = a;
+		}
+	}
+	for (unsigned int i = 0; i < n; i++) {
+		want[order[i]] = (int8_t)(15 - i);
+	}
 }
 
-/* (11-28) a group's priority class (gLock held by the caller); used at its next start in a slot */
-void akita_mali_group_class(int g, unsigned int cls);
+/*
+ * (11-28) The resident groups whose rank changed get their new priority while they run: CSG_EP_REQ's priority, the
+ * CSG_REQ endpoint-config bit toggled against its ack, one doorbell for all of them (as panthor's csg_slot_prog: the
+ * firmware takes the new endpoint request at once), each ack waited for. SKIP: the slot about to be started.
+ */
+static void
+apply_ranks(const int8_t want[CSG_SLOTS], int skip)
+{
+	uint32_t ring = 0;
 
-static bool slot_stop(unsigned int s);
-static bool group_idle(unsigned int g);
-static void flush_gpu(void);
+	for (unsigned int s = 0; s < CSG_SLOTS; s++) {
+		volatile uint32_t *gin, *gout;
+		uint32_t *gc;
+
+		if ((int)s == skip || slot_group[s] == 0 || want[s] < 0 || slots[s].prio == want[s]) {
+			continue;
+		}
+		group_blocks(s, &gin, &gout, &gc);
+		if (gin == NULL || gout == NULL) {
+			continue;
+		}
+		from_gpu(gout, 64);
+		gin[CSG_EP_REQ_LO / 4] = (gin[CSG_EP_REQ_LO / 4] & 0x0fffffffu) | (uint32_t)want[s] << 28;
+		gin[CSG_REQ / 4] = (gin[CSG_REQ / 4] & ~CSG_REQ_EP_CFG) | ((gout[CSG_ACK / 4] & CSG_REQ_EP_CFG) ^ CSG_REQ_EP_CFG);
+		to_gpu(gin, 128);
+		slots[s].prio = want[s];
+		ring |= 1u << s;
+	}
+	if (ring == 0) {
+		return;
+	}
+	from_gpu(glb_out, 64);
+	glb_in[GLB_DB_REQ / 4] = glb_out[GLB_DB_ACK / 4] ^ ring;
+	to_gpu(glb_in, 64);
+	ring_doorbell(0);
+	for (unsigned int s = 0; s < CSG_SLOTS; s++) {
+		volatile uint32_t *gin, *gout;
+		uint32_t *gc;
+
+		if (!(ring & (1u << s))) {
+			continue;
+		}
+		group_blocks(s, &gin, &gout, &gc);
+		if (!acked(&gin[CSG_REQ / 4], &gout[CSG_ACK / 4], CSG_REQ_EP_CFG, 100)) {
+			printf("mali: slot %u did not take its new priority %d (CSG_REQ 0x%x, ACK 0x%x)\n", s, want[s],
+			    gin[CSG_REQ / 4], gout[CSG_ACK / 4]);
+		}
+	}
+}
+
+/* (11-28) a group's priority class (gLock held by the caller): the resident groups re-ranked at once, running or not */
+void akita_mali_group_class(int g, unsigned int cls);
 
 void
 akita_mali_group_class(int g, unsigned int cls)
 {
 	static unsigned int said;
-	int s;
+	int8_t want[CSG_SLOTS];
 
 	if (g < 0 || g >= MAX_GROUPS || !groups[g].used) {
 		return;
@@ -2179,21 +2247,13 @@ akita_mali_group_class(int g, unsigned int cls)
 		return;
 	}
 	groups[g].cls = (uint8_t)cls;
-	/* resident and idle: its slot given up now, so that its next submission starts it again with the new priority */
-	s = groups[g].slot;
-	if (s >= 0 && s < CSG_SLOTS && slot_group[s] == (unsigned int)g + 1) {
-		flush_gpu();
-		if (group_idle((unsigned int)g)) {
-			if (!slot_stop((unsigned int)s)) {
-				printf("mali: group %d in slot %d did not end for its new priority\n", g, s);
-			}
-			groups[g].slot = -1;
-			slot_group[s] = 0;
-		}
+	if (groups[g].slot >= 0) {
+		rank_slots(-1, 0, want);
+		apply_ranks(want, -1);
 	}
-	if (said++ < 16) {
-		printf("mali: group %d: priority class %u (%s)\n", g, cls, s >= 0 && groups[g].slot < 0 ? "its slot given up: "
-		    "the new priority at its next start" : s >= 0 ? "busy: the new priority at its next start" : "not resident");
+	if (said++ < 24) {
+		printf("mali: group %d: priority class %u%s%d\n", g, cls, groups[g].slot >= 0 ? ", now CSG priority " :
+		    " (not resident) ", groups[g].slot >= 0 ? slots[groups[g].slot].prio : -1);
 	}
 }
 
@@ -2213,6 +2273,18 @@ slot_start(unsigned int s, unsigned int g)
 	uint64_t shaders = rd64(SHADER_PRESENT);
 	unsigned int compute = 0;
 
+	{
+		/*
+		 * (11-28) the resident groups re-ranked with this one before anything of its own slot is written: their
+		 * endpoint-config requests and doorbell done and acknowledged first (made in the middle of this start, a
+		 * doorbell rang while the start was half-written and SpringBoard's blurred panels drew black). With every group
+		 * of the default class nothing changes for them.
+		 */
+		int8_t want0[CSG_SLOTS];
+
+		rank_slots((int)s, g, want0);
+		apply_ranks(want0, (int)s);
+	}
 	group_blocks(s, &gin, &gout, &gc);
 	if (gin == NULL || gout == NULL || grp->queues > gc[GROUP_STREAM_NUM / 4]) {
 		return false;
@@ -2274,12 +2346,19 @@ slot_start(unsigned int s, unsigned int g)
 	 * own). With the same one (every hakios-metal client asks 1) the firmware handed the endpoints out in pieces -- one
 	 * group the compute ones, another the fragment and tiler -- and each waited for the other's for good (CS blocked
 	 * on resources, 0x5). The first slot, backboardd's as a rule, ranks first. (The client's PRIORITY is kept.) */
-	slots[s].prio = (int8_t)slot_priority(s, g);
-	if (grp->cls != 1) {
-		static unsigned int said;
+	{
+		int8_t want[CSG_SLOTS];
 
-		if (said++ < 16) {
-			printf("mali: group %u starts in slot %u with CSG priority %d (class %u)\n", g, s, slots[s].prio, grp->cls);
+		/* (ranked, and the others' changes made, at the top of slot_start: not between its own requests) */
+		rank_slots((int)s, g, want);
+		slots[s].prio = want[s];
+		if (grp->cls != 1) {
+			static unsigned int said;
+
+			if (said++ < 16) {
+				printf("mali: group %u starts in slot %u with CSG priority %d (class %u)\n", g, s, slots[s].prio,
+				    grp->cls);
+			}
 		}
 	}
 	gin[CSG_EP_REQ_LO / 4] = compute | compute << 8 | 1u << 16 | (uint32_t)slots[s].prio << 28;
