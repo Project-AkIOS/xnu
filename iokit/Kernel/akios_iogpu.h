@@ -146,6 +146,8 @@ public:
 	 */
 	virtual int newHardwareQueue(int as, uint8_t priority);
 	virtual void freeHardwareQueue(int hq);
+	/* (11-28) the queue's priority class (0 low, 1 normal, 2 high, 3 real-time), from IOGPU's effective priority */
+	virtual void setHardwareQueuePriority(int hq, uint8_t cls) {}
 	virtual uint64_t submitToHardwareQueue(int hq, uint64_t stream, uint32_t length);
 	virtual uint64_t hardwareQueueReached(int hq);
 	virtual bool hardwareQueueFaulted(int hq, uint64_t seqno);

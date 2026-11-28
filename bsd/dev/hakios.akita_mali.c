@@ -1449,6 +1449,7 @@ static struct mali_group {
 	unsigned int vm, queues;
 	struct mali_queue q[MAX_QUEUES];
 	uint8_t priority;
+	uint8_t cls;                    /* (11-28) IOGPU's priority class: 0 low, 1 normal (default), 2 high, 3 real-time */
 	unsigned int restarts;
 	int slot;                       /* the firmware's group slot it has now, -1: none */
 	uint64_t last_used;             /* mach absolute time of its last submission */
@@ -1461,6 +1462,7 @@ static unsigned int slot_group[CSG_SLOTS], as_vm[AS_SLOTS];
  * as before, the tenth group ever made found it empty) */
 static struct {
 	bool made;
+	int8_t prio;                    /* (11-28) the CSG priority its group was started with; -1: no group */
 	uint32_t suspend_va, user_va[MAX_QUEUES];
 	vm_offset_t user[MAX_QUEUES];
 } slots[CSG_SLOTS];
@@ -2119,7 +2121,80 @@ slot_stop(unsigned int s)
 	glb_in[GLB_DB_REQ / 4] = glb_out[GLB_DB_ACK / 4] ^ (1u << s);
 	to_gpu(glb_in, 64);
 	ring_doorbell(0);
+	slots[s].prio = -1;
 	return acked(&gin[CSG_REQ / 4], &gout[CSG_ACK / 4], 7, 200);
+}
+
+/*
+ * (11-28) The CSG priority for group G starting in slot S: by its IOGPU priority class first, then by slot as before
+ * (class 1 -- every group until a queue is told otherwise -- in slot s gets 15 - s, exactly what it had), and never the
+ * same as a resident group's (equal priorities had the firmware hand the endpoints out in pieces and deadlock). A
+ * group's class reaches the hardware the next time it is started in a slot (no endpoint-config request while running).
+ */
+static unsigned int
+slot_priority(unsigned int s, unsigned int g)
+{
+	static const int base[4] = { 7, 15, 15, 15 };   /* low groups below every normal one; high/real-time above by rank */
+	unsigned int cls = groups[g].cls > 3 ? 1 : groups[g].cls;
+	int want = cls == 1 ? 15 - (int)s : cls == 0 ? base[0] - (int)s : base[cls];
+	bool used[16] = { false };
+
+	for (unsigned int o = 0; o < CSG_SLOTS; o++) {
+		if (o != s && slot_group[o] != 0 && slots[o].prio >= 0) {
+			used[slots[o].prio] = true;
+		}
+	}
+	if (want < 0) {
+		want = 0;
+	}
+	for (int d = 0; d < 16; d++) {          /* the nearest free value: below first (a newcomer does not jump a peer), then above */
+		if (want - d >= 0 && !used[want - d]) {
+			return (unsigned int)(want - d);
+		}
+		if (want + d <= 15 && !used[want + d]) {
+			return (unsigned int)(want + d);
+		}
+	}
+	return 15 - s;
+}
+
+/* (11-28) a group's priority class (gLock held by the caller); used at its next start in a slot */
+void akita_mali_group_class(int g, unsigned int cls);
+
+static bool slot_stop(unsigned int s);
+static bool group_idle(unsigned int g);
+static void flush_gpu(void);
+
+void
+akita_mali_group_class(int g, unsigned int cls)
+{
+	static unsigned int said;
+	int s;
+
+	if (g < 0 || g >= MAX_GROUPS || !groups[g].used) {
+		return;
+	}
+	cls = cls > 3 ? 1 : cls;
+	if (groups[g].cls == cls) {
+		return;
+	}
+	groups[g].cls = (uint8_t)cls;
+	/* resident and idle: its slot given up now, so that its next submission starts it again with the new priority */
+	s = groups[g].slot;
+	if (s >= 0 && s < CSG_SLOTS && slot_group[s] == (unsigned int)g + 1) {
+		flush_gpu();
+		if (group_idle((unsigned int)g)) {
+			if (!slot_stop((unsigned int)s)) {
+				printf("mali: group %d in slot %d did not end for its new priority\n", g, s);
+			}
+			groups[g].slot = -1;
+			slot_group[s] = 0;
+		}
+	}
+	if (said++ < 16) {
+		printf("mali: group %d: priority class %u (%s)\n", g, cls, s >= 0 && groups[g].slot < 0 ? "its slot given up: "
+		    "the new priority at its next start" : s >= 0 ? "busy: the new priority at its next start" : "not resident");
+	}
 }
 
 /*
@@ -2199,7 +2274,15 @@ slot_start(unsigned int s, unsigned int g)
 	 * own). With the same one (every hakios-metal client asks 1) the firmware handed the endpoints out in pieces -- one
 	 * group the compute ones, another the fragment and tiler -- and each waited for the other's for good (CS blocked
 	 * on resources, 0x5). The first slot, backboardd's as a rule, ranks first. (The client's PRIORITY is kept.) */
-	gin[CSG_EP_REQ_LO / 4] = compute | compute << 8 | 1u << 16 | (uint32_t)(15 - s) << 28;
+	slots[s].prio = (int8_t)slot_priority(s, g);
+	if (grp->cls != 1) {
+		static unsigned int said;
+
+		if (said++ < 16) {
+			printf("mali: group %u starts in slot %u with CSG priority %d (class %u)\n", g, s, slots[s].prio, grp->cls);
+		}
+	}
+	gin[CSG_EP_REQ_LO / 4] = compute | compute << 8 | 1u << 16 | (uint32_t)slots[s].prio << 28;
 	gin[CSG_EP_REQ_HI / 4] = 0;
 	gin[CSG_CONFIG / 4] = vms[grp->vm].as;  /* the group's address space: its VM's, for now */
 	gin[CSG_SUSPEND_BUF_LO / 4] = slots[s].suspend_va;
@@ -2371,6 +2454,7 @@ akita_mali_group_new(int vm, unsigned int nqueues, const uint32_t *ring_sizes, u
 	grp->used = true;
 	grp->queues = nqueues;
 	grp->priority = priority;
+	grp->cls = 1;
 	grp->last_used = mach_absolute_time();
 	mali_irq_attach();
 	printf("mali: group %u made in VM %d, %u queue(s)\n", g, vm, nqueues);
@@ -2677,6 +2761,7 @@ group_restart(unsigned int g)
 	if (!slot_start(s, g)) {
 		/* (the slot is given up: the group takes one again at its next submission) */
 		slot_group[s] = 0;
+		slots[s].prio = -1;
 		grp->slot = -1;
 		for (unsigned int q = 0; q < grp->queues; q++) {
 			*grp->q[q].seqno = grp->q[q].submitted;

@@ -12,6 +12,8 @@
 #include "akios_shared_event.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBSD.h>
+#include <kern/thread_call.h>
+extern "C" boolean_t task_is_gpu_denied(task_t task);
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
@@ -497,6 +499,13 @@ class IOGPUDeviceUserClient : public IOUserClient
 		uint32_t sharedSlot;            /* in the client-shared blocks */
 		bool prepared;
 		uint8_t purgeable;              /* (11-28) its purgeable state as Metal sees it: 2 non-volatile (0: not set = 2) */
+		/*
+		 * (11-28) kind 0 is pageable, purgeable memory wired while the GPU maps it. Volatile, it is taken from the GPU
+		 * and unwired once this client has nothing on the GPU (evicted): the VM may then reclaim it; made non-volatile
+		 * (or named by a submission) it is wired and mapped again at the same GPU address.
+		 */
+		bool evicted, wantEmpty;
+		uint32_t gpuFlags;              /* how it was mapped for the GPU (for mapping it again) */
 		struct resource *nextDeferred;
 		uint64_t deferredUntil;         /* freed once every submission of the client numbered below this is done */
 	};
@@ -525,7 +534,7 @@ class IOGPUDeviceUserClient : public IOUserClient
 		for (uint32_t i = 0; i < fResourceCount; i++) {
 			struct resource *o = fResources[i];
 
-			if (o != NULL && o != r && o->gpuLength != 0 && page >= o->gpuBase && page < o->gpuBase + o->gpuLength) {
+			if (o != NULL && o != r && o->gpuLength != 0 && !o->evicted && page >= o->gpuBase && page < o->gpuBase + o->gpuLength) {
 				return true;
 			}
 		}
@@ -563,8 +572,16 @@ class IOGPUDeviceUserClient : public IOUserClient
 	/* command queues (selector 6): the id is the index + 1 */
 	enum { kMaxQueues = 64, kMaxNotificationQueues = 64 };
 	/* (11-28) priority/background (selector 26) and QoS (27) kept as IOGPUCommandQueue keeps them (+0x444/0x448/0x450) */
-	struct queue { bool used; int hq; uint32_t nq; uint32_t priority, background, qos; } fQueues[kMaxQueues];
+	struct queue { bool used; int hq; uint32_t nq; uint32_t priority, background, qos; bool prioritySet; } fQueues[kMaxQueues];
 	IOReturn purgeable(uint32_t id, uint32_t state, uint32_t *old);
+	/* (11-28) the purgeable machinery (fLock held unless said) */
+	uint32_t fSubmitting;           /* submissions between their start and being queued */
+	thread_call_t fEvictCall;       /* tries evicting again while the client is busy on the GPU */
+	static void evictCallback(thread_call_param_t self, thread_call_param_t);
+	void evictVolatile(void);       /* (fLock not held) */
+	bool restore(struct resource *r, uint32_t *old);
+	uint32_t mdState(struct resource *r);
+	void applyPriority(uint32_t id);
 	struct nqueue { IOSharedDataQueue *queue; IOMemoryMap *map; mach_port_t port; } fNQueues[kMaxNotificationQueues];
 	bool addressSpace(void);
 	void deleteQueue(uint32_t id);
@@ -728,6 +745,7 @@ IOGPUDeviceUserClient::setUp(IOGPU *gpu, task_t task, void *securityID, uint32_t
 	}
 	fGlobalID = IOGPU::nextObjectIDs(1);
 	fDeviceID = IOGPU::nextObjectIDs(1);
+	fEvictCall = thread_call_allocate(&IOGPUDeviceUserClient::evictCallback, this);
 	if (!attach(gpu)) {
 		return false;
 	}
@@ -787,6 +805,9 @@ IOGPUDeviceUserClient::releaseAll(void)
 IOReturn
 IOGPUDeviceUserClient::clientClose(void)
 {
+	if (fEvictCall != NULL) {
+		thread_call_cancel_wait(fEvictCall);
+	}
 	releaseAll();           /* (it takes the locks it needs: deleting a queue waits for the GPU, unlocked) */
 	terminate();
 	return kIOReturnSuccess;
@@ -795,6 +816,11 @@ IOGPUDeviceUserClient::clientClose(void)
 void
 IOGPUDeviceUserClient::free(void)
 {
+	if (fEvictCall != NULL) {
+		thread_call_cancel_wait(fEvictCall);
+		thread_call_free(fEvictCall);
+		fEvictCall = NULL;
+	}
 	releaseAll();
 	if (fLock != NULL) {
 		IOLockFree(fLock);
@@ -1125,8 +1151,8 @@ IOGPUDeviceUserClient::releaseResource(struct resource *r)
 		}
 		r->gpuLength = 0;
 	}
-	/* the GPU's view first (updated before this returns), then the memory */
-	if (r->gpuLength != 0 && fAS >= 0) {
+	/* the GPU's view first (updated before this returns), then the memory (an evicted resource has none) */
+	if (r->gpuLength != 0 && fAS >= 0 && !r->evicted) {
 		/*
 		 * (11-26) the client's own pages sit at their own addresses, and QuartzCore makes buffers over overlapping
 		 * pieces of the same memory: the pages another of its buffers still covers stay mapped (unmapped with
@@ -1210,16 +1236,38 @@ IOGPUDeviceUserClient::s_new_resource(OSObject *target, void *reference, IOExter
 		 * caches are cleaned and invalidated around every submission, as for panthor's buffers): a non-cacheable
 		 * mapping left every shader-drawn frame black (11-26) while clears and copies worked.
 		 */
-		md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
-		    (kIOWriteCombineCache << kIOMemoryBufferCacheShift), size, page_size);
+		/*
+		 * (11-28) pageable and purgeable (kIOMemoryPageable | kIOMemoryPurgeable: a purgeable VM object, write-combined),
+		 * wired at once for the GPU's tables: Metal's volatile buffers can be given back to the system (purgeable()).
+		 * Fresh pageable memory is zero-filled by the VM.
+		 */
+		static int pageable = -1;
+
+		if (pageable < 0) {
+			uint32_t v = 1;
+
+			PE_parse_boot_argn("iogpu_pageable", &v, sizeof(v));    /* 0: wired kernel memory, as before 11-28 */
+			pageable = v != 0;
+		}
+		md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | (pageable ? kIOMemoryPageable |
+		    kIOMemoryPurgeable : kIOMemoryKernelUserShared) | (kIOWriteCombineCache << kIOMemoryBufferCacheShift), size,
+		    page_size);
 		if (md == NULL) {
 			ret = kIOReturnNoMemory;
 			break;
 		}
-		if (a.flags & kIOGPUFlagZeroFill) {
-			bzero(md->getBytesNoCopy(), size);
-		}
 		r->memory = md;
+		if (!pageable) {
+			if (a.flags & kIOGPUFlagZeroFill) {
+				bzero(md->getBytesNoCopy(), size);
+			}
+			r->kind = kIOGPUResourceSysMem | 0x10000;       /* (not purgeable for real: the state is only kept) */
+		} else if (md->prepare() != kIOReturnSuccess) {
+			ret = kIOReturnNoMemory;
+			break;
+		} else {
+			r->prepared = true;
+		}
 		r->map = md->createMappingInTask(me->fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
 		if (r->map == NULL) {
 			ret = kIOReturnNoMemory;
@@ -1346,6 +1394,7 @@ IOGPUDeviceUserClient::s_new_resource(OSObject *target, void *reference, IOExter
 	if (ret == kIOReturnSuccess && !me->addressSpace()) {
 		ret = kIOReturnNoResources;
 	}
+	r->gpuFlags = gpuFlags;
 	if (ret == kIOReturnSuccess && r->shared == NULL && !me->fGPU->mapIntoAddressSpace(me->fAS, r->gpuBase, r->memory, 0,
 	    r->gpuLength, gpuFlags)) {
 		IOLog("IOGPU: kind 0x%x at 0x%llx+%llu: the GPU's map refused it\n", a.kind, r->gpuBase, r->gpuLength);
@@ -1624,10 +1673,58 @@ IOGPUDeviceUserClient::t_finish_resource_event(void *p1, void *p2, void *p3, voi
  * Our resources' memory is wired for the GPU's tables and is never reclaimed (as on a system under no pressure): the
  * state is kept as Metal set it and answered back. (Reclaiming volatile memory waits on unwired, faultable GPU memory.)
  */
+/* (fLock held) the VM's own state of a kind-0 resource's memory, as Apple answers it: 2 non-volatile, 3 volatile, 4 empty */
+uint32_t
+IOGPUDeviceUserClient::mdState(struct resource *r)
+{
+	IOOptionBits now = kIOMemoryPurgeableNonVolatile;
+
+	if (r->memory->setPurgeable(kIOMemoryPurgeableKeepCurrent, &now) != kIOReturnSuccess) {
+		return r->purgeable != 0 ? r->purgeable : 2;
+	}
+	return now >= 2 && now <= 4 ? now : 1;
+}
+
+/* (fLock held) an evicted resource wired and in the GPU's tables again; *old: its state before (4: the VM emptied it) */
+bool
+IOGPUDeviceUserClient::restore(struct resource *r, uint32_t *old)
+{
+	IOOptionBits before = kIOMemoryPurgeableNonVolatile;
+
+	(void)r->memory->setPurgeable(kIOMemoryPurgeableNonVolatile, &before);
+	if (old != NULL) {
+		*old = before >= 2 && before <= 4 ? before : 1;
+	}
+	if (!r->evicted) {
+		return true;
+	}
+	if (r->memory->prepare() != kIOReturnSuccess) {
+		IOLog("IOGPU: a purgeable resource at 0x%llx could not be wired again\n", r->gpuBase);
+		return false;
+	}
+	r->prepared = true;
+	if (!fGPU->mapIntoAddressSpace(fAS, r->gpuBase, r->memory, 0, r->gpuLength, r->gpuFlags)) {
+		IOLog("IOGPU: a purgeable resource at 0x%llx could not be mapped again\n", r->gpuBase);
+		r->memory->complete();
+		r->prepared = false;
+		return false;
+	}
+	r->evicted = false;
+	return true;
+}
+
+/*
+ * (11-28, as Apple's IOGPUDevice::set_resource_purgeable) the states are IOMemoryDescriptor's / MTLPurgeableState's:
+ * 1 keep the current one, 2 non-volatile, 3 volatile, 4 empty; 5 make resident, 6 evict. The answer is the state before.
+ * Kind 0 (our own memory) for real: volatile, it leaves the GPU and is unwired once this client has nothing on the GPU,
+ * and the VM may take it; non-volatile again, it comes back (4: emptied meanwhile). Other kinds (the client's own pages,
+ * surfaces) keep the state as Metal set it.
+ */
 IOReturn
 IOGPUDeviceUserClient::purgeable(uint32_t id, uint32_t state, uint32_t *old)
 {
 	struct resource *r;
+	bool tryEvict = false;
 
 	if (id == 0 || state < 1 || state > 6) {
 		return kIOReturnBadArgument;
@@ -1638,14 +1735,116 @@ IOGPUDeviceUserClient::purgeable(uint32_t id, uint32_t state, uint32_t *old)
 		IOLockUnlock(fLock);
 		return kIOReturnBadArgument;
 	}
-	*old = r->purgeable != 0 ? r->purgeable : 2;
-	if (state >= 2 && state <= 4) {
+	if (r->kind != kIOGPUResourceSysMem || r->memory == NULL) {
+		*old = r->purgeable != 0 ? r->purgeable : 2;
+		if (state >= 2 && state <= 4) {
+			r->purgeable = (uint8_t)state;
+		} else if (state == 5) {
+			r->purgeable = 2;
+		}
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
+	switch (state) {
+	case 2:
+	case 5:
+		if (!restore(r, old)) {
+			IOLockUnlock(fLock);
+			return kIOReturnNoMemory;
+		}
+		r->purgeable = 2;
+		r->wantEmpty = false;
+		break;
+	case 3:
+	case 4:
+		*old = mdState(r);
+		if (!r->evicted) {
+			/* (wired: the VM cannot take it yet; evictVolatile unwires it once the GPU is done with this client) */
+			(void)r->memory->setPurgeable(kIOMemoryPurgeableVolatile, NULL);
+			tryEvict = true;
+		} else if (state == 4) {
+			(void)r->memory->setPurgeable(kIOMemoryPurgeableEmpty, NULL);
+		}
 		r->purgeable = (uint8_t)state;
-	} else if (state == 5) {
-		r->purgeable = 2;               /* (resident again: its contents as they are) */
+		r->wantEmpty = state == 4;
+		break;
+	default:                        /* 1 keep, 6 evict (as Apple's system memory: nothing done) */
+		*old = mdState(r);
+		break;
 	}
 	IOLockUnlock(fLock);
+	if (tryEvict) {
+		evictVolatile();
+	}
 	return kIOReturnSuccess;
+}
+
+/*
+ * (fLock not held) Every volatile, still-wired kind-0 resource taken from the GPU and unwired -- only while this client
+ * has nothing on the GPU and no submission under way (its resources are in its own GPU address space: nothing else can
+ * reach them). Busy: tried again in 50 ms.
+ */
+void
+IOGPUDeviceUserClient::evictVolatile(void)
+{
+	bool busy, left = false;
+	uint32_t evicted = 0;
+	static int enabled = -1;
+
+	/* boot-arg iogpu_evict=0: volatile memory stays wired and mapped (the state is still kept and answered) */
+	if (enabled < 0) {
+		uint32_t v = 1;
+
+		PE_parse_boot_argn("iogpu_evict", &v, sizeof(v));
+		enabled = v != 0;
+	}
+	if (!enabled) {
+		return;
+	}
+
+	IOLockLock(fLock);
+	busy = fSubmitting != 0 || fGPU->oldestPendingNumber(this) != ~0ULL;
+	for (uint32_t i = 0; i < fResourceCount; i++) {
+		struct resource *r = fResources[i];
+
+		if (r == NULL || r->kind != kIOGPUResourceSysMem || r->evicted || !(r->purgeable == 3 || r->purgeable == 4)) {
+			continue;
+		}
+		if (busy || fAS < 0) {
+			left = true;
+			continue;
+		}
+		fGPU->unmapFromAddressSpace(fAS, r->gpuBase, r->gpuLength);
+		if (r->prepared) {
+			r->memory->complete();
+			r->prepared = false;
+		}
+		r->evicted = true;
+		if (r->wantEmpty) {
+			(void)r->memory->setPurgeable(kIOMemoryPurgeableEmpty, NULL);
+		}
+		evicted++;
+	}
+	IOLockUnlock(fLock);
+	if (evicted != 0) {
+		static uint32_t said;
+
+		if (said++ < 16) {
+			IOLog("IOGPU: %u volatile resource(s) given back to the system (unwired, off the GPU)\n", evicted);
+		}
+	}
+	if (left && fEvictCall != NULL) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(fEvictCall, deadline);
+	}
+}
+
+void
+IOGPUDeviceUserClient::evictCallback(thread_call_param_t self, thread_call_param_t)
+{
+	((IOGPUDeviceUserClient *)self)->evictVolatile();
 }
 
 IOReturn
@@ -1726,9 +1925,36 @@ IOGPUDeviceUserClient::s_set_priority_and_background(OSObject *target, void *ref
 	}
 	me->fQueues[id - 1].priority = priority;
 	me->fQueues[id - 1].background = background;
+	me->fQueues[id - 1].prioritySet = true;
 	IOLockUnlock(me->fLock);
+	me->applyPriority(id);
 	args->scalarOutput[0] = priority;
 	return kIOReturnSuccess;
+}
+
+/*
+ * (11-28) The queue's effective priority to the hardware queue, as IOGPUCommandQueue::updatePriority: the asked one while
+ * the app may use the GPU in the foreground, its background setting otherwise (3 counts as 2). Classes: 5 real-time 3,
+ * 0 high 2, 1 normal 1 (also 4), 2 low 0. Evaluated when set (an app's change of role is seen at its next setting).
+ */
+void
+IOGPUDeviceUserClient::applyPriority(uint32_t id)
+{
+	uint32_t eff;
+	int hq;
+
+	IOLockLock(fLock);
+	if (id < 1 || id > kMaxQueues || !fQueues[id - 1].used || !fQueues[id - 1].prioritySet) {
+		IOLockUnlock(fLock);
+		return;
+	}
+	eff = task_is_gpu_denied(fTask) ? fQueues[id - 1].background : fQueues[id - 1].priority;
+	hq = fQueues[id - 1].hq;
+	IOLockUnlock(fLock);
+	if (eff == 3) {
+		eff = 2;
+	}
+	fGPU->setHardwareQueuePriority(hq, eff == 5 ? 3 : eff == 0 ? 2 : eff == 2 ? 0 : 1);
 }
 
 /* Selector 27 (queue; {QoS level 0-4}): kept per queue (IOGPUCommandQueue::setQualityOfService) */
@@ -1899,9 +2125,11 @@ IOGPUDeviceUserClient::s_new_command_queue(OSObject *target, void *reference, IO
 		int hq = me->fGPU->newHardwareQueue(me->fAS, 2);
 
 		if (hq >= 0) {
+			bzero(&me->fQueues[i], sizeof(me->fQueues[i]));
 			me->fQueues[i].used = true;
 			me->fQueues[i].hq = hq;
 			me->fQueues[i].nq = 0;
+			me->fQueues[i].background = 2;
 			out[0] = i + 1;
 			out[1] = IOGPU::nextObjectIDs(1);
 			ret = kIOReturnSuccess;
@@ -2093,6 +2321,17 @@ IOGPUDeviceUserClient::resourceSegments(const uint8_t *list, uint32_t size, stru
 				uint32_t sid;
 				bool known = false;
 
+				/* (11-28) an evicted (volatile) resource named by the buffer: back on the GPU before the buffer goes */
+				if (ids[k] >= 1 && ids[k] <= fResourceCount && (r = fResources[ids[k] - 1]) != NULL && r->evicted) {
+					IOLockLock(fLock);
+					if (r->evicted) {
+						(void)restore(r, NULL);
+						(void)r->memory->setPurgeable(r->purgeable == 4 ? kIOMemoryPurgeableEmpty :
+						    kIOMemoryPurgeableVolatile, NULL);      /* (its state stays Metal's; wired, nothing is taken) */
+					}
+					IOLockUnlock(fLock);
+				}
+
 				if (!(usage[k] & 2) || ids[k] < 1 || ids[k] > fResourceCount || (r = fResources[ids[k] - 1]) == NULL ||
 				    r->surface == NULL) {
 					continue;
@@ -2230,9 +2469,21 @@ IOGPUDeviceUserClient::submit(uint32_t queueID, const uint8_t *args, uint32_t ar
 	}
 	IOLockLock(fLock);
 	q = queueID >= 1 && queueID <= kMaxQueues ? fQueues[queueID - 1] : (struct queue){ false, -1, 0 };
+	if (q.used && q.nq != 0) {
+		fSubmitting++;          /* (11-28: no eviction while a submission is under way) */
+	}
 	IOLockUnlock(fLock);
 	if (!q.used || q.nq == 0) {
 		return kIOReturnBadArgument;
+	}
+	/*
+	 * (11-28, IOGPUCommandQueue::updatePriority / IOGPUDevice::checkBackgroundAppRoleAllowed) a queue whose background
+	 * setting is 3 may not use the GPU while its app is not in the foreground (RunningBoard denies it the GPU:
+	 * task_is_gpu_denied): its buffers complete with an error at once, as Apple's queue in its error state.
+	 */
+	bool denied = q.background == 3 && task_is_gpu_denied(current_task());
+	if (denied) {
+		q.hq = -1;
 	}
 	fGPU->lockSubmissions();
 	nq = fNQueues[q.nq - 1].queue;
@@ -2241,6 +2492,9 @@ IOGPUDeviceUserClient::submit(uint32_t queueID, const uint8_t *args, uint32_t ar
 	}
 	fGPU->unlockSubmissions();
 	if (nq == NULL) {
+		IOLockLock(fLock);
+		fSubmitting--;
+		IOLockUnlock(fLock);
 		return kIOReturnBadArgument;
 	}
 	for (uint32_t i = 0; i < count; i++) {
@@ -2275,6 +2529,9 @@ IOGPUDeviceUserClient::submit(uint32_t queueID, const uint8_t *args, uint32_t ar
 		fGPU->unlockSubmissions();
 	}
 	nq->release();
+	IOLockLock(fLock);
+	fSubmitting--;
+	IOLockUnlock(fLock);
 	freeDeferred(false);
 	return kIOReturnSuccess;
 }

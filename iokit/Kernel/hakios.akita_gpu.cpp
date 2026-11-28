@@ -197,6 +197,7 @@ public:
 	    uint32_t flags) APPLE_KEXT_OVERRIDE;
 	virtual void unmapFromAddressSpace(int as, uint64_t va, uint64_t len) APPLE_KEXT_OVERRIDE;
 	virtual int newHardwareQueue(int as, uint8_t priority) APPLE_KEXT_OVERRIDE;
+	virtual void setHardwareQueuePriority(int hq, uint8_t cls) APPLE_KEXT_OVERRIDE;
 	virtual void freeHardwareQueue(int hq) APPLE_KEXT_OVERRIDE;
 	virtual uint64_t submitToHardwareQueue(int hq, uint64_t stream, uint32_t length) APPLE_KEXT_OVERRIDE;
 	virtual uint64_t hardwareQueueReached(int hq) APPLE_KEXT_OVERRIDE;
@@ -394,6 +395,17 @@ HakiosGPU::newHardwareQueue(int as, uint8_t priority)
 	g = akita_mali_group_new(as, 1, &ring, priority);
 	IOLockUnlock(gLock);
 	return g;
+}
+
+extern "C" void akita_mali_group_class(int g, unsigned int cls);
+
+/* (11-28) the CSG group's priority class: used when the group next starts in a slot */
+void
+HakiosGPU::setHardwareQueuePriority(int hq, uint8_t cls)
+{
+	IOLockLock(gLock);
+	akita_mali_group_class(hq, cls);
+	IOLockUnlock(gLock);
 }
 
 void
