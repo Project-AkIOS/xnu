@@ -258,6 +258,10 @@ ustacks_task(task_t task, struct proc *proc)
 	static struct {
 		uint64_t tid, pc, lr, fp, x[3], tsd;
 		int state;
+		int tsusp;              /* (11-28) the thread's kernel holds */
+		uint64_t wev;           /* (11-28) what it waits on (unslid when a kernel address) */
+		unsigned nk;            /* (11-28) its kernel frames, while it is off the processor (unslid) */
+		uint64_t kbt[10];
 		char name[64];          /* (bsd_getthreadname() copies MAXTHREADNAMESIZE, 64) */
 	} snap[USTACKS_MAX_THREADS];
 	char line[1600];
@@ -298,6 +302,31 @@ ustacks_task(task_t task, struct proc *proc)
 			snap[count].x[r] = get_saved_state_reg(state, r);
 		}
 		snap[count].tsd = thread->machine.cthread_self;
+		/* (11-28) where a waiting thread stands in the kernel: its switch frame, then the frame pointers, kept to its
+		 * own kernel stack (a thread that is waiting does not move while the task lock is held... nearly: hence the
+		 * bounds) */
+		snap[count].tsusp = thread->suspend_count;
+		snap[count].wev = (uint64_t)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event);
+		snap[count].nk = 0;
+		if (!(thread->state & TH_RUN) && thread->kernel_stack != 0 && thread->machine.kstackptr != NULL) {
+			vm_offset_t lo = thread->kernel_stack, hi = lo + kernel_stack_size;
+			const struct arm_kernel_saved_state *ks = &thread_get_kernel_state(thread)->machine.ss;
+			uint64_t kfp = ks->fp;
+
+			snap[count].kbt[snap[count].nk++] = VM_KERNEL_UNSLIDE(ptrauth_strip(ks->lr, ptrauth_key_return_address));
+			while (snap[count].nk < 10 && kfp >= lo && kfp + 16 <= hi && (kfp & 7) == 0) {
+				uint64_t next = ((uint64_t *)kfp)[0], lr = ((uint64_t *)kfp)[1];
+
+				if (lr == 0) {
+					break;
+				}
+				snap[count].kbt[snap[count].nk++] = VM_KERNEL_UNSLIDE(ptrauth_strip(lr, ptrauth_key_return_address));
+				if (next <= kfp) {
+					break;
+				}
+				kfp = next;
+			}
+		}
 		count++;
 	}
 	map = task->map;
@@ -320,8 +349,9 @@ ustacks_task(task_t task, struct proc *proc)
 
 	clock_get_system_microtime(&secs, &usecs);
 	absolutetime_to_nanoseconds(mach_absolute_time(), &nanos);
-	snprintf(line, sizeof(line), "ustacks: %s[%d] %u threads, shared cache slide 0x%x, uptime %lu.%03u, at %llu\n",
-	    proc_name_address(proc), proc_pid(proc), count, slide, (unsigned long)secs, (unsigned)usecs / 1000, nanos / 1000);
+	snprintf(line, sizeof(line), "ustacks: %s[%d] %u threads, shared cache slide 0x%x, uptime %lu.%03u, at %llu; task held %d, "
+	    "stopped %d\n", proc_name_address(proc), proc_pid(proc), count, slide, (unsigned long)secs, (unsigned)usecs / 1000,
+	    nanos / 1000, task->suspend_count, task->user_stop_count);
 	ustacks_say(line);
 
 #if __has_include(<vm/vm_map_xnu.h>)
@@ -397,6 +427,16 @@ ustacks_task(task_t task, struct proc *proc)
 		}
 		snprintf(line + at, sizeof(line) - at, "\n");
 		ustacks_say(line);
+		if (snap[i].nk != 0 || snap[i].tsusp != 0 || snap[i].wev != 0) {
+			/* (11-28) the kernel side: held, the wait event, the kernel frames (unslid: kernel.full's addresses) */
+			at = snprintf(line, sizeof(line), "ustacks:   kernel: held %d, waits on 0x%llx, frames", snap[i].tsusp,
+			    (unsigned long long)snap[i].wev);
+			for (unsigned k = 0; k < snap[i].nk; k++) {
+				at += snprintf(line + at, sizeof(line) - at, " 0x%llx", (unsigned long long)snap[i].kbt[k]);
+			}
+			snprintf(line + at, sizeof(line) - at, "\n");
+			ustacks_say(line);
+		}
 	}
 #if __has_include(<vm/vm_map_xnu.h>)
 	vm_map_switch_back(old_map);

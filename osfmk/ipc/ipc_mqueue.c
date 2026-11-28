@@ -428,6 +428,9 @@ ipc_mqueue_changed(
  *		MACH_SEND_TIMED_OUT	Caller still has message.
  *		MACH_SEND_INTERRUPTED	Caller still has message.
  */
+static TUNABLE(uint32_t, ipc_fullqlog, "fullqlog", 0);
+extern char *proc_name_address(void *p);
+
 mach_msg_return_t
 ipc_mqueue_send_locked(
 	ipc_mqueue_t            mqueue,
@@ -469,6 +472,16 @@ ipc_mqueue_send_locked(
 			return MACH_SEND_NO_BUFFER;
 		}
 		port->ip_fullwaiters = true;
+
+		if (ipc_fullqlog) {
+			/* (AkIOS 11-28) boot-arg fullqlog=1: a sender about to wait for room, and whose port it is */
+			task_t rtask = TASK_NULL;
+			pid_t rpid = ipc_port_get_receiver_task_locked(port, &rtask);
+
+			printf("fullq: %s[%d] waits to send id %d to a port of pid %d (%u of %u queued)%s\n",
+			    proc_name_address(current_proc()), proc_pid(current_proc()), ikm_header(kmsg)->msgh_id, rpid,
+			    mqueue->imq_msgcount, mqueue->imq_qlimit, (option & MACH_SEND_TIMEOUT) ? ", with a timeout" : "");
+		}
 
 		if (option & MACH_SEND_TIMEOUT) {
 			clock_interval_to_deadline(send_timeout, 1000 * NSEC_PER_USEC, &deadline);

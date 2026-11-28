@@ -3997,8 +3997,48 @@ task_threads_from_user(
 #define TASK_HOLD_LEGACY        2
 #define TASK_HOLD_LEGACY_ALL    3
 
+static kern_return_t place_task_hold_now(task_t task, int mode);
+static kern_return_t release_task_hold_now(task_t task, int mode);
+
+/*
+ * (11-28) Boot-arg holdlog=1: every hold placed on or taken off a user task (task_suspend/task_resume, the suspend2
+ * tokens, pid_suspend/pid_resume) printed with who asked, the task and its count after -- for apps left stopped after
+ * they were brought to the front.
+ */
+static TUNABLE(uint32_t, task_holdlog, "holdlog", 0);
+
+static void
+task_holdlog_say(task_t task, int mode, bool place, kern_return_t kr)
+{
+	if (task_holdlog == 0 || get_bsdtask_info(task) == NULL) {
+		return;
+	}
+	printf("taskhold: %s[%d] %s %s[%d] (mode %d): %d, now %d stops, %d legacy%s\n",
+	    proc_name_address(get_bsdtask_info(current_task())), proc_pid(get_bsdtask_info(current_task())),
+	    place ? "holds" : "releases", proc_name_address(get_bsdtask_info(task)), task_pid(task), mode, kr,
+	    task->user_stop_count, task->legacy_stop_count, task->pidsuspended ? ", pid-suspended" : "");
+}
+
 static kern_return_t
-place_task_hold(
+place_task_hold(task_t task, int mode)
+{
+	kern_return_t kr = place_task_hold_now(task, mode);
+
+	task_holdlog_say(task, mode, true, kr);
+	return kr;
+}
+
+static kern_return_t
+release_task_hold(task_t task, int mode)
+{
+	kern_return_t kr = release_task_hold_now(task, mode);
+
+	task_holdlog_say(task, mode, false, kr);
+	return kr;
+}
+
+static kern_return_t
+place_task_hold_now(
 	task_t task,
 	int mode)
 {
@@ -4065,7 +4105,7 @@ place_task_hold(
 }
 
 static kern_return_t
-release_task_hold(
+release_task_hold_now(
 	task_t          task,
 	int                     mode)
 {
