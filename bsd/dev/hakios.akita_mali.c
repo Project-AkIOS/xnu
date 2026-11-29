@@ -3111,7 +3111,7 @@ gpu_reset(const char *culprit)
  * IOGPU ends such a command buffer and the system goes on; here, as panthor does on the firmware's progress-timer event
  * (CSG REQ/ACK bit 31), the group is restarted (group_restart: ended, its unreached submissions counted lost, started
  * again with empty rings, its waiters told). A second watch for when the firmware says nothing: a queue with work given
- * whose sequence number has not moved for mali_hang_ms (default 5000; 0: off) milliseconds. True when it restarted G.
+ * whose sequence number has not moved for mali_hang_ms milliseconds (boot-arg; default 0, off). True when it restarted G.
  */
 #define CSG_PROGRESS_TIMER_EVENT (1u << 31)
 static unsigned int mali_hang_ms = ~0u;
@@ -3126,7 +3126,9 @@ hang_check(unsigned int s, unsigned int g, volatile uint32_t *gin, volatile uint
 	const char *why = NULL;
 
 	if (mali_hang_ms == ~0u) {
-		unsigned int ms = 5000;
+		/* (opt-in: a long job that is still running -- MercuryPosterExtension's wallpaper -- looked the same to it; the
+		 * firmware's progress timer caught every real hang) */
+		unsigned int ms = 0;
 		PE_parse_boot_argn("mali_hang_ms", &ms, sizeof(ms));
 		mali_hang_ms = ms;
 	}
