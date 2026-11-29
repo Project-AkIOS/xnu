@@ -621,6 +621,13 @@ fw_state(const char *when)
 	fwlog_dump(when);
 }
 
+/* (11-29) the firmware's sections as loaded, for gpu_reset (panthor's panthor_fw_init_section_mem on a reset) */
+#define FW_SECTIONS_MAX         32
+static struct { vm_offset_t memory; vm_size_t size; const uint8_t *data; uint32_t len; } fw_sections[FW_SECTIONS_MAX];
+static unsigned int fw_section_count;
+static const uint8_t *fw_image;
+static uint32_t fw_image_end;
+
 static bool
 load_section(const uint8_t *fw, uint64_t fw_size, const uint32_t *w)
 {
@@ -651,6 +658,14 @@ load_section(const uint8_t *fw, uint64_t fw_size, const uint32_t *w)
 	}
 	memcpy((void *)memory, fw + data, data_end - data);    /* the rest stays zero (kmem_alloc's KMA_ZERO) */
 	clean_dcache(memory, (unsigned)round_page(size), FALSE);
+	if (fw_section_count < FW_SECTIONS_MAX) {
+		/* (11-29) kept for a GPU reset: the section's first contents, put back before the MCU starts again */
+		fw_sections[fw_section_count].memory = memory;
+		fw_sections[fw_section_count].size = size;
+		fw_sections[fw_section_count].data = fw + data;
+		fw_sections[fw_section_count].len = data_end - data;
+		fw_section_count++;
+	}
 
 	attributes = (flags & IF_WRITE) ? PTE_RW : PTE_RO;
 	if (!(flags & IF_EXECUTE)) {
@@ -706,8 +721,9 @@ fwlog_setup(const uint8_t *fw, uint32_t end)
 		memset(w, 0, sizeof(w));
 		memcpy(w, fw + off + 4, MIN(size - 4, sizeof(w)));
 		if ((header & 0xff) == 3 && size >= 4 + 7 * 4 && strncmp((const char *)fw + off + 4 + 7 * 4, "fwlog", 5) == 0) {
-			vm_offset_t text = map_region(FWLOG_VA, FWLOG_SIZE);
-			vm_offset_t ptrs = map_region(FWLOG_PTRS_VA, 0x2000);
+			/* (mapped once: a GPU reset only pokes the firmware's words again) */
+			vm_offset_t text = fwlog ? (vm_offset_t)fwlog : map_region(FWLOG_VA, FWLOG_SIZE);
+			vm_offset_t ptrs = fwlog ? (vm_offset_t)fwlog_insert : map_region(FWLOG_PTRS_VA, 0x2000);
 
 			if (text != 0 && ptrs != 0) {
 				fwlog = (char *)text;
@@ -830,6 +846,8 @@ load_firmware(void)
 		return false;
 	}
 	fwlog_setup(fw, end);
+	fw_image = fw;
+	fw_image_end = end;
 	/* the MCU's zone for groups (suspend buffers, queues' user pages): mapped now, before the MCU walks these tables --
 	 * changing the MCU's own address space under it (as_update(0)) left a group unstarted */
 	mcu_pool = map_region(MCU_ZONE_BASE, MCU_POOL_SIZE);
@@ -1431,6 +1449,8 @@ struct mali_queue {
 #define LOST_RANGES             4
 	struct { uint64_t after, upto; } lost[LOST_RANGES];
 	unsigned int lost_next;
+	/* (11-29) the hang watchdog: the sequence number last seen moving, and when (hang_check) */
+	uint64_t hang_seq, hang_since;
 };
 
 static struct mali_vm {
@@ -1451,6 +1471,9 @@ static struct mali_group {
 	uint8_t priority;
 	uint8_t cls;                    /* (11-28) IOGPU's priority class: 0 low, 1 normal (default), 2 high, 3 real-time */
 	unsigned int restarts;
+	unsigned int hangs;             /* (11-29) restarts for work that stopped moving (hang_check) */
+	bool banned;                    /* (11-29) MALI_BAN_HANGS hangs: its work no longer reaches the GPU */
+	char owner[32];                 /* (11-29) the process that made it, for the hang reports */
 	int slot;                       /* the firmware's group slot it has now, -1: none */
 	uint64_t last_used;             /* mach absolute time of its last submission */
 } groups[MAX_GROUPS];
@@ -2535,8 +2558,15 @@ akita_mali_group_new(int vm, unsigned int nqueues, const uint32_t *ring_sizes, u
 	grp->priority = priority;
 	grp->cls = 1;
 	grp->last_used = mach_absolute_time();
+	grp->hangs = 0;
+	grp->banned = false;
+	proc_selfname(grp->owner, sizeof(grp->owner));
+	for (unsigned int q = 0; q < nqueues; q++) {
+		grp->q[q].hang_seq = 0;
+		grp->q[q].hang_since = 0;
+	}
 	mali_irq_attach();
-	printf("mali: group %u made in VM %d, %u queue(s)\n", g, vm, nqueues);
+	printf("mali: group %u made in VM %d, %u queue(s), for %s\n", g, vm, nqueues, grp->owner);
 	return (int)g;
 }
 
@@ -2655,6 +2685,22 @@ akita_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size)
 
 	if (g < 0 || g >= MAX_GROUPS || !groups[g].used || q >= groups[g].queues || (size & 7) || size == 0) {
 		return 0;
+	}
+	if (groups[g].banned) {
+		/* (11-29) a banned group's work (hang_check): reached at once, and lost -- its waiters go on */
+		mq = &groups[g].q[q];
+		mq->submitted++;
+		*mq->seqno = mq->submitted;
+		to_gpu((void *)mq->seqno, 8);
+		unsigned int last = (mq->lost_next + LOST_RANGES - 1) % LOST_RANGES;
+		if (mq->lost_next != 0 && mq->lost[last].upto == mq->submitted - 1) {
+			mq->lost[last].upto = mq->submitted;
+		} else {
+			mq->lost[mq->lost_next % LOST_RANGES].after = mq->submitted - 1;
+			mq->lost[mq->lost_next % LOST_RANGES].upto = mq->submitted;
+			mq->lost_next++;
+		}
+		return mq->submitted;
 	}
 	/* A SLOT FOR THE GROUP, if it has none (its first work, or its slot went to another while it was idle): a free
 	 * one, or an idle group's; with every slot's group at work, waited for -- their work goes on meanwhile (the
@@ -2808,19 +2854,21 @@ heap_grow(unsigned int vm, uint64_t ctx_va)
 #define CS_FAULT_BIT            (1u << 30)
 #define CS_FATAL_BIT            (1u << 31)
 
-static void
+static bool
 group_restart(unsigned int g)
 {
 	struct mali_group *grp = &groups[g];
 	unsigned int s;
+	bool ended = true;
 
 	if (grp->slot < 0) {
-		return;                         /* (not in a slot: nothing of it is with the firmware) */
+		return true;                    /* (not in a slot: nothing of it is with the firmware) */
 	}
 	s = (unsigned int)grp->slot;
 	grp->restarts++;
 	if (!slot_stop(s)) {
 		printf("mali: group %u: not ended for its restart (slot %u)\n", g, s);
+		ended = false;
 	}
 	as_update(grp->vm);             /* (its address space back on, if a page fault turned it off: mmu_faults) */
 	for (unsigned int q = 0; q < grp->queues; q++) {
@@ -2847,10 +2895,11 @@ group_restart(unsigned int g)
 			to_gpu((void *)grp->q[q].seqno, 8);
 			grp->q[q].seen = grp->q[q].submitted;
 		}
-		return;
+		return ended;
 	}
 	wr(MMU_IRQ_CLEAR, 0xffffffff);
 	printf("mali: group %u started again after a fatal error (restart %u)\n", g, grp->restarts);
+	return ended;
 }
 
 /*
@@ -2948,6 +2997,189 @@ mmu_faults(void)
 	}
 }
 
+/*
+ * (11-29) A GPU RESET, when a hung group cannot even be ended (its fragment job stuck in the hardware: CSG TERMINATE
+ * not acknowledged -- every other group then waited behind it, the screen frozen). As panthor's reset: the MCU stopped
+ * and the GPU soft-reset, the L2 powered again, the firmware's sections put back as loaded, the MCU started and its
+ * global interface set up again; every group out of its slot with what it had not reached counted lost (its waiters go
+ * on), every address space given up -- each group takes a slot and an address space again at its next submission.
+ * Boot-arg mali_reset=0: no reset (the hung group is left as it is).
+ */
+static unsigned int gpu_resets;
+static void stop(void);
+
+static void
+gpu_reset(const char *culprit)
+{
+	unsigned int allow = 1;
+
+	PE_parse_boot_argn("mali_reset", &allow, sizeof(allow));
+	if (!allow || fw_image == NULL) {
+		return;
+	}
+	gpu_resets++;
+	printf("mali: GPU RESET %u (a hung job of %s could not be ended)\n", gpu_resets, culprit);
+	/* the groups first: out of their slots, their unreached work lost */
+	for (unsigned int g = 0; g < MAX_GROUPS; g++) {
+		struct mali_group *grp = &groups[g];
+
+		if (!grp->used) {
+			continue;
+		}
+		for (unsigned int q = 0; q < grp->queues; q++) {
+			struct mali_queue *mq = &grp->q[q];
+
+			from_gpu((void *)mq->seqno, 8);
+			if (*mq->seqno < mq->submitted) {
+				mq->lost[mq->lost_next % LOST_RANGES].after = *mq->seqno;
+				mq->lost[mq->lost_next % LOST_RANGES].upto = mq->submitted;
+				mq->lost_next++;
+				printf("mali: group %u (%s) queue %u: submissions %llu..%llu are lost with the reset\n", g, grp->owner, q,
+				    *mq->seqno + 1, mq->submitted);
+			}
+			*mq->seqno = mq->submitted;
+			to_gpu((void *)mq->seqno, 8);
+			mq->seen = mq->submitted;
+			mq->hang_since = 0;
+		}
+		grp->slot = -1;
+	}
+	for (unsigned int s = 0; s < CSG_SLOTS; s++) {
+		slot_group[s] = 0;
+		slots[s].prio = -1;
+	}
+	for (unsigned int as = 1; as < AS_SLOTS; as++) {
+		if (as_vm[as] != 0) {
+			vms[as_vm[as]].as = 0;
+			as_vm[as] = 0;
+		}
+	}
+	/* the hardware */
+	stop();
+	wr(GPU_IRQ_CLEAR, 0xffffffff);
+	configure();
+	wr64(L2_PWRON, rd64(L2_PRESENT));
+	if (!wait_for(L2_READY, (uint32_t)rd64(L2_PRESENT), (uint32_t)rd64(L2_PRESENT), 100000)) {
+		printf("mali: reset: L2 not ready (ready 0x%llx)\n", rd64(L2_READY));
+		return;
+	}
+	for (unsigned int i = 0; i < fw_section_count; i++) {
+		memcpy((void *)fw_sections[i].memory, fw_sections[i].data, fw_sections[i].len);
+		bzero((void *)(fw_sections[i].memory + fw_sections[i].len), fw_sections[i].size - fw_sections[i].len);
+		clean_dcache(fw_sections[i].memory, (unsigned)round_page(fw_sections[i].size), FALSE);
+	}
+	fwlog_setup(fw_image, fw_image_end);
+	if (!wait_for(AS0 + AS_STATUS, AS_STATUS_ACTIVE, 0, 100000)) {
+		printf("mali: reset: address space 0 busy\n");
+		return;
+	}
+	wr64(AS0 + AS_TRANSCFG, TRANSCFG_VALUE);
+	wr64(AS0 + AS_TRANSTAB, kvtophys((vm_offset_t)level0));
+	wr64(AS0 + AS_MEMATTR, MEMATTR_TABLE);
+	wr(AS0 + AS_COMMAND, AS_CMD_UPDATE);
+	if (!wait_for(AS0 + AS_STATUS, AS_STATUS_ACTIVE, 0, 100000)) {
+		printf("mali: reset: the address space update did not complete\n");
+		return;
+	}
+	wr(JOB_IRQ_CLEAR, 0xffffffff);
+	wr(MMU_IRQ_CLEAR, 0xffffffff);
+	wr(MCU_CONTROL, MCU_REQ_AUTO);
+	if (!wait_for(MCU_STATUS, 3, MCU_ENABLED, 1000000)) {
+		printf("mali: reset: the MCU did not come up (MCU_STATUS 0x%x)\n", rd(MCU_STATUS));
+		return;
+	}
+	for (int i = 0; i < 100; i++) {
+		flush_dcache(shared_iface, GPU_PAGE, FALSE);
+		if (*(volatile uint32_t *)shared_iface != 0) {
+			break;
+		}
+		delay(10000);
+	}
+	if (!global_setup()) {
+		printf("mali: reset: the global interface did not set up\n");
+		return;
+	}
+	if (mali_irq_on) {
+		wr(JOB_IRQ_MASK, 0xffffffff);   /* (the job interrupts again, as mali_irq_attach left them) */
+	}
+	printf("mali: GPU RESET %u done: the firmware runs again; groups take slots at their next submission\n", gpu_resets);
+}
+
+/*
+ * (11-29) A GPU HANG: work that stops moving. Before, one stuck fragment job (iOS 27's icon effects) left every queue of
+ * the GPU blocked behind it for good -- the screen froze, and only the 10 s wait timeouts' dumps said so. An iPhone's
+ * IOGPU ends such a command buffer and the system goes on; here, as panthor does on the firmware's progress-timer event
+ * (CSG REQ/ACK bit 31), the group is restarted (group_restart: ended, its unreached submissions counted lost, started
+ * again with empty rings, its waiters told). A second watch for when the firmware says nothing: a queue with work given
+ * whose sequence number has not moved for mali_hang_ms (default 5000; 0: off) milliseconds. True when it restarted G.
+ */
+#define CSG_PROGRESS_TIMER_EVENT (1u << 31)
+static unsigned int mali_hang_ms = ~0u;
+void akita_mali_debug(void);
+extern void proc_selfname(char *buf, int size);
+
+static bool
+hang_check(unsigned int s, unsigned int g, volatile uint32_t *gin, volatile uint32_t *gout)
+{
+	struct mali_group *grp = &groups[g];
+	const uint64_t now = mach_absolute_time();
+	const char *why = NULL;
+
+	if (mali_hang_ms == ~0u) {
+		unsigned int ms = 5000;
+		PE_parse_boot_argn("mali_hang_ms", &ms, sizeof(ms));
+		mali_hang_ms = ms;
+	}
+	from_gpu((void *)gout, 64);
+	if ((gin[CSG_REQ / 4] ^ gout[CSG_ACK / 4]) & CSG_PROGRESS_TIMER_EVENT) {
+		gin[CSG_REQ / 4] = (gin[CSG_REQ / 4] & ~CSG_PROGRESS_TIMER_EVENT) | (gout[CSG_ACK / 4] & CSG_PROGRESS_TIMER_EVENT);
+		to_gpu((void *)gin, 64);
+		why = "the firmware's progress timer";
+	}
+	for (unsigned int q = 0; why == NULL && mali_hang_ms != 0 && q < grp->queues; q++) {
+		struct mali_queue *mq = &grp->q[q];
+		uint64_t ns;
+
+		from_gpu((void *)mq->seqno, 8);
+		if (*mq->seqno >= mq->submitted || *mq->seqno != mq->hang_seq || mq->hang_since == 0) {
+			mq->hang_seq = *mq->seqno;  /* (idle, or moving: the watch starts again from here) */
+			mq->hang_since = now;
+			continue;
+		}
+		absolutetime_to_nanoseconds(now - mq->hang_since, &ns);
+		if (ns / 1000000 >= mali_hang_ms) {
+			why = "no progress";
+		}
+	}
+	if (why == NULL) {
+		return false;
+	}
+	grp->hangs++;
+	printf("mali: GPU HANG in group %u (slot %u, %s): %s -- its work is dropped and it restarts (hang %u)\n", g, s,
+	    grp->owner, why, grp->hangs);
+	{
+		/* (11-29) a repeat offender: from its MALI_BAN_HANGS-th hang on, its submissions are completed at once as lost
+		 * (akita_mali_submit) -- as iOS takes the GPU from a process whose work keeps hanging it, so that the rest of the
+		 * system is not reset every few seconds. Boot-arg mali_ban=N: after N hangs (0: never) */
+		unsigned int ban = 3;
+		PE_parse_boot_argn("mali_ban", &ban, sizeof(ban));
+		if (ban != 0 && grp->hangs >= ban && !grp->banned) {
+			grp->banned = true;
+			printf("mali: group %u (%s) is BANNED from the GPU after %u hangs: its work is dropped from now on\n", g,
+			    grp->owner, grp->hangs);
+		}
+	}
+	akita_mali_debug();                     /* (where it stood, for the log) */
+	if (!group_restart(g)) {
+		/* the firmware could not end it (its job is stuck in the hardware): the whole GPU starts again */
+		gpu_reset(grp->owner);
+	}
+	for (unsigned int q = 0; q < grp->queues; q++) {
+		grp->q[q].hang_since = 0;
+	}
+	return true;
+}
+
 static int mali_heap_say = -1;      /* boot-arg mali_heap_say: each tiler OOM said */
 
 static void
@@ -2974,6 +3206,9 @@ tiler_oom(void)
 		}
 		g = slot_group[s] - 1;          /* (the group that has the slot) */
 		group_blocks(s, &gin, &gout, &gc);
+		if (hang_check(s, g, gin, gout)) {
+			continue;                   /* (restarted: nothing of its old state is left to look at) */
+		}
 		for (unsigned int q = 0; q < groups[g].queues; q++) {
 			stream_blocks(gc, q, &sin, &sout);
 			from_gpu(sout, 256);
