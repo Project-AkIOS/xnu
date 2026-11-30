@@ -607,6 +607,11 @@ class IOGPUDeviceUserClient : public IOUserClient
 	static const IOExternalTrap sTraps[14];
 	IOReturn t_submit_command_buffer(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
 	IOReturn t_unsupported(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
+	/* (11-30) resource groups (MTLResidencySet): their members' bookkeeping asks nothing of the GPU here */
+	bool isGroup(uint64_t id);
+	IOReturn t_group_resources(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
+	IOReturn t_queue_set_resource_groups(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
+	static IOReturn s_group_resources(OSObject *target, void *reference, IOExternalMethodArguments *args);
 	IOReturn t_delete_resource(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
 	IOReturn t_finish_resource_event(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
 	IOReturn t_set_resource_purgeable(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
@@ -716,8 +721,8 @@ const IOExternalMethodDispatch IOGPUDeviceUserClient::sMethods[56] = {
 	U(1, 0, 0, 0),                                  /* 49 perform_io */
 	U(1, 0, 0, 0),                                  /* 50 io_command_buffer_complete */
 	U(3, 0, 0, 0),                                  /* 51 io_command_buffer_barrier_complete */
-	U(2, V, 0, 0),                                  /* 52 group_add_resources */
-	U(2, V, 0, 0),                                  /* 53 group_remove_resources */
+	M(s_group_resources, 2, V, 0, 0),               /* 52 group_add_resources */
+	M(s_group_resources, 2, V, 0, 0),               /* 53 group_remove_resources */
 	M(s_create_device_assertion, 2, 0, 1, 0),       /* 54 */
 	M(s_perform_mapping, 0, 0, 0, 0),               /* 55 */
 };
@@ -1221,6 +1226,7 @@ struct IOGPUNewResourceOut {
 #define kIOGPUResourceSysMem    0x00
 #define kIOGPUResourceClient    0x80
 #define kIOGPUResourceSurface   0x82
+#define kIOGPUResourceGroup     0x03
 #define kIOGPUFlagZeroFill      0x40
 #define kIOGPUFlagPrivate       0x2000
 #define kIOGPUFlagGPURead       0x10
@@ -1537,6 +1543,11 @@ IOGPUDeviceUserClient::s_new_resource(OSObject *target, void *reference, IOExter
 		}
 		break;
 	}
+	case kIOGPUResourceGroup:
+		/* (11-30) a resource group -- an MTLResidencySet's (IOGPUMetalResidencySet: capacity at +0x38): no memory and
+		 * no GPU mapping, an id and its shared slot; its members are kept by traps 4-6 / selectors 52-53, which ask
+		 * nothing of the GPU here (every resource is mapped for the GPU while it lives) */
+		break;
 	default:
 		if (said++ < 8) {
 			IOLog("IOGPU: a resource of kind 0x%x was asked for: not yet\n", a.kind);
@@ -1550,7 +1561,7 @@ IOGPUDeviceUserClient::s_new_resource(OSObject *target, void *reference, IOExter
 		ret = kIOReturnNoResources;
 	}
 	r->gpuFlags = gpuFlags;
-	if (ret == kIOReturnSuccess && r->shared == NULL && !me->fGPU->mapIntoAddressSpace(me->fAS, r->gpuBase, r->memory, 0,
+	if (ret == kIOReturnSuccess && r->shared == NULL && r->memory != NULL && !me->fGPU->mapIntoAddressSpace(me->fAS, r->gpuBase, r->memory, 0,
 	    r->gpuLength, gpuFlags)) {
 		IOLog("IOGPU: kind 0x%x at 0x%llx+%llu: the GPU's map refused it\n", a.kind, r->gpuBase, r->gpuLength);
 		r->gpuLength = 0;               /* (nothing left mapped to undo) */
@@ -1771,10 +1782,10 @@ const IOExternalTrap IOGPUDeviceUserClient::sTraps[14] = {
 	T(t_delete_resource),           /*  1 */
 	T(t_finish_resource_event),     /*  2 */
 	T(t_set_resource_purgeable),    /*  3 */
-	T(t_unsupported),               /*  4 group_add_resources */
-	T(t_unsupported),               /*  5 group_remove_resources */
-	T(t_unsupported),               /*  6 group_update_resources */
-	T(t_unsupported),               /*  7 queue_set_resource_groups */
+	T(t_group_resources),           /*  4 group_add_resources */
+	T(t_group_resources),           /*  5 group_remove_resources */
+	T(t_group_resources),           /*  6 group_update_resources */
+	T(t_queue_set_resource_groups), /*  7 queue_set_resource_groups */
 	T(t_unsupported),               /*  8 set_display_params */
 	T(t_unsupported),               /*  9 signal_shared_event */
 	T(t_unsupported),               /* 10 wait_shared_event */
@@ -1798,6 +1809,47 @@ IOReturn
 IOGPUDeviceUserClient::t_unsupported(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6)
 {
 	return kIOReturnUnsupported;
+}
+
+/* (11-30) the group named by id (a kind-3 resource of this client)? */
+bool
+IOGPUDeviceUserClient::isGroup(uint64_t id)
+{
+	bool yes;
+
+	IOLockLock(fLock);
+	yes = id >= 1 && id <= fResourceCount && fResources[id - 1] != NULL && fResources[id - 1]->kind == kIOGPUResourceGroup;
+	IOLockUnlock(fLock);
+	return yes;
+}
+
+/* traps 4-6 (group, counts, the ids or a lone id inline -- IOGPUResourceGroupUpdateResources): the group checked; the
+ * members need nothing here, being mapped for the GPU while they live */
+IOReturn
+IOGPUDeviceUserClient::t_group_resources(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6)
+{
+	return isGroup((uint64_t)(uintptr_t)p1) ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
+/* trap 7 (queue, the groups a queue keeps resident: -[MTLCommandQueue addResidencySet:]): nothing more to keep here */
+IOReturn
+IOGPUDeviceUserClient::t_queue_set_resource_groups(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6)
+{
+	uint64_t queue = (uint64_t)(uintptr_t)p1;
+
+	return queue >= 1 && queue <= kMaxQueues && fQueues[queue - 1].used ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
+/* selectors 52 / 53 (scalars: group, count; structure: count 8-byte entries): as traps 4-6 */
+IOReturn
+IOGPUDeviceUserClient::s_group_resources(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	IOGPUDeviceUserClient *me = (IOGPUDeviceUserClient *)target;
+
+	if (args->structureInputSize < 8ULL * args->scalarInput[1]) {
+		return kIOReturnBadArgument;
+	}
+	return me->isGroup(args->scalarInput[0]) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 IOReturn
