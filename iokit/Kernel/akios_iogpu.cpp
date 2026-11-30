@@ -4,7 +4,7 @@
  * What is answered so far: opening a device (type 1) and the questions IOGPUDeviceCreateWithOptions asks before it
  * hands back a device -- the configuration (0), the name (1), the event machine with the stamp page (2), the trace
  * filter (3), the device information (4), trace ids (5), the shared information (16), memory data (21) and the
- * allocated size (23). Every other selector answers kIOReturnUnsupported until it is written; the shapes of all 56
+ * allocated size (23); (11-30) MTLFence and MTLEvent (17-20, kernel commands 5, 6 and 10). Every other selector answers kIOReturnUnsupported until it is written; the shapes of all 56
  * are in the table, so a caller with the wrong sizes is refused by IOUserClient as it would be by Apple's kernel.
  */
 #include "akios_iogpu.h"
@@ -590,6 +590,18 @@ class IOGPUDeviceUserClient : public IOUserClient
 	void destroyNotificationQueue(uint32_t id);
 	IOReturn submit(uint32_t queueID, const uint8_t *args, uint32_t argsSize, uint32_t count);
 	void kernelCommands(const struct IOGPUCommandBufferArgs *a, struct IOGPU::pending *p);
+	/* (11-30) MTLFence and MTLEvent (selectors 17-20): the id is the index + 1. A fence is an id alone -- a queue's
+	 * command buffers run in order here, which is what a fence between its encoders asks; an event is a value with
+	 * waiters (the shared event's machinery, unshared: no port), named by id in kernel commands 5 (signal) and 6 / 10
+	 * (wait) */
+	enum { kMaxFences = 1024, kMaxEvents = 512 };
+	uint8_t *fFences;                       /* kMaxFences bits (allocated at the first fence) */
+	IOSurfaceSharedEvent **fEvents;         /* kMaxEvents (allocated at the first event) */
+	IOSurfaceSharedEvent *eventFor(uint32_t id);    /* held, or NULL (fLock held) */
+	static IOReturn s_create_mtlfence(OSObject *target, void *reference, IOExternalMethodArguments *args);
+	static IOReturn s_destroy_mtlfence(OSObject *target, void *reference, IOExternalMethodArguments *args);
+	static IOReturn s_create_mtlevent(OSObject *target, void *reference, IOExternalMethodArguments *args);
+	static IOReturn s_destroy_mtlevent(OSObject *target, void *reference, IOExternalMethodArguments *args);
 	void resourceSegments(const uint8_t *list, uint32_t size, struct IOGPU::pending *p);
 
 	static const IOExternalTrap sTraps[14];
@@ -669,10 +681,10 @@ const IOExternalMethodDispatch IOGPUDeviceUserClient::sMethods[56] = {
 	M(s_create_notificationqueue, 2, 0, 0, 0x10),   /* 14 */
 	M(s_destroy_notificationqueue, 1, 0, 0, 0),     /* 15 */
 	M(s_get_shared_info, 0, 0, 0, 8),               /* 16 */
-	U(0, 0, 0, 4),                                  /* 17 create_mtlfence */
-	U(1, 0, 0, 0),                                  /* 18 destroy_mtlfence */
-	U(1, 0, 0, 0x18),                               /* 19 create_mtlevent */
-	U(1, 0, 0, 0),                                  /* 20 destroy_mtlevent */
+	M(s_create_mtlfence, 0, 0, 0, 4),               /* 17 */
+	M(s_destroy_mtlfence, 1, 0, 0, 0),              /* 18 */
+	M(s_create_mtlevent, 1, 0, 0, 0x18),            /* 19 */
+	M(s_destroy_mtlevent, 1, 0, 0, 0),              /* 20 */
 	M(s_get_memory_data, 0, 0, 0, 0x30),            /* 21 */
 	U(0, 0, 0, V),                                  /* 22 unsupported (Apple's too) */
 	M(s_get_allocated_size, 0, 0, 1, 0),            /* 23 */
@@ -798,6 +810,15 @@ IOGPUDeviceUserClient::releaseAll(void)
 		OSSafeReleaseNULL(fShmem[i].map);
 		OSSafeReleaseNULL(fShmem[i].memory);
 	}
+	if (fEvents != NULL) {
+		for (unsigned i = 0; i < kMaxEvents; i++) {
+			OSSafeReleaseNULL(fEvents[i]);
+		}
+		IOFreeData(fEvents, sizeof(IOSurfaceSharedEvent *) * kMaxEvents);
+	}
+	if (fFences != NULL) {
+		IOFreeData(fFences, kMaxFences / 8);
+	}
 	OSSafeReleaseNULL(fStampMap);
 	if (fLock != NULL) {
 		IOLockUnlock(fLock);
@@ -869,6 +890,111 @@ IOGPUDeviceUserClient::s_unsupported(OSObject *target, void *reference, IOExtern
 		    args->scalarInputCount > 1 ? args->scalarInput[1] : 0, args->structureInputSize);
 	}
 	return kIOReturnUnsupported;
+}
+
+IOSurfaceSharedEvent *
+IOGPUDeviceUserClient::eventFor(uint32_t id)
+{
+	if (fEvents == NULL || id < 1 || id > kMaxEvents || fEvents[id - 1] == NULL) {
+		return NULL;
+	}
+	fEvents[id - 1]->retain();
+	return fEvents[id - 1];
+}
+
+/* 17: a fence id (structure out: u32) */
+IOReturn
+IOGPUDeviceUserClient::s_create_mtlfence(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	IOGPUDeviceUserClient *me = (IOGPUDeviceUserClient *)target;
+	IOReturn ret = kIOReturnNoResources;
+
+	IOLockLock(me->fLock);
+	if (me->fFences == NULL) {
+		me->fFences = (uint8_t *)IOMallocZeroData(kMaxFences / 8);
+	}
+	for (uint32_t i = 0; me->fFences != NULL && i < kMaxFences; i++) {
+		if (!(me->fFences[i / 8] & (1u << (i % 8)))) {
+			me->fFences[i / 8] |= (uint8_t)(1u << (i % 8));
+			*(uint32_t *)args->structureOutput = i + 1;
+			ret = kIOReturnSuccess;
+			break;
+		}
+	}
+	IOLockUnlock(me->fLock);
+	return ret;
+}
+
+/* 18: scalar the fence id */
+IOReturn
+IOGPUDeviceUserClient::s_destroy_mtlfence(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	IOGPUDeviceUserClient *me = (IOGPUDeviceUserClient *)target;
+	uint64_t id = args->scalarInput[0];
+
+	if (id < 1 || id > kMaxFences) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(me->fLock);
+	if (me->fFences != NULL) {
+		me->fFences[(id - 1) / 8] &= (uint8_t)~(1u << ((id - 1) % 8));
+	}
+	IOLockUnlock(me->fLock);
+	return kIOReturnSuccess;
+}
+
+/* 19: scalar the options; structure out (0x18) {u64 id, u64 0, u64 flags} -- flags bit 0 rollback (IOGPUMTLEvent
+ * -supportsRollback), not offered */
+IOReturn
+IOGPUDeviceUserClient::s_create_mtlevent(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	IOGPUDeviceUserClient *me = (IOGPUDeviceUserClient *)target;
+	uint64_t *out = (uint64_t *)args->structureOutput;
+	IOSurfaceSharedEvent *e = IOSurfaceSharedEvent::create();
+	IOReturn ret = kIOReturnNoResources;
+
+	if (e == NULL) {
+		return kIOReturnNoMemory;
+	}
+	IOLockLock(me->fLock);
+	if (me->fEvents == NULL) {
+		me->fEvents = (IOSurfaceSharedEvent **)IOMallocZeroData(sizeof(IOSurfaceSharedEvent *) * kMaxEvents);
+	}
+	for (uint32_t i = 0; me->fEvents != NULL && i < kMaxEvents; i++) {
+		if (me->fEvents[i] == NULL) {
+			me->fEvents[i] = e;
+			e = NULL;
+			out[0] = i + 1;
+			out[1] = 0;
+			out[2] = 0;
+			ret = kIOReturnSuccess;
+			break;
+		}
+	}
+	IOLockUnlock(me->fLock);
+	OSSafeReleaseNULL(e);
+	return ret;
+}
+
+/* 20: scalar the event id (a submission still waiting on it or signalling it holds its own reference) */
+IOReturn
+IOGPUDeviceUserClient::s_destroy_mtlevent(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	IOGPUDeviceUserClient *me = (IOGPUDeviceUserClient *)target;
+	uint64_t id = args->scalarInput[0];
+	IOSurfaceSharedEvent *e = NULL;
+
+	if (id < 1 || id > kMaxEvents) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(me->fLock);
+	if (me->fEvents != NULL) {
+		e = me->fEvents[id - 1];
+		me->fEvents[id - 1] = NULL;
+	}
+	IOLockUnlock(me->fLock);
+	OSSafeReleaseNULL(e);
+	return kIOReturnSuccess;
 }
 
 IOReturn
@@ -2473,7 +2599,27 @@ IOGPUDeviceUserClient::kernelCommands(const struct IOGPUCommandBufferArgs *a, st
 					if (size < 8 || (size & 3) || c + size > end) {
 						break;
 					}
-					if ((type == 3 || type == 4 || type == 0xb || type == 0xd) && size >= 0x18) {
+					if ((type == 5 || type == 6 || type == 0xa) && size >= 0x18) {
+						/* (11-30) an MTLEvent's: 5 signal {id, -, value}, 6 / 10 wait {id, timeout, value} (IOGPUMTLEvent's
+						 * _encodeIOGPUKernel{Signal,Wait}EventCommandArgs; 10 when the event's barrier is off) */
+						uint32_t id = *(const uint32_t *)(kcmd + c + 8);
+						uint64_t value = *(const uint64_t *)(kcmd + c + 0x10);
+						IOSurfaceSharedEvent *e = eventFor(id);
+
+						if (e == NULL) {
+							if (said++ < 8) {
+								IOLog("IOGPU: kernel command %u names no event (id %u)\n", type, id);
+							}
+						} else if (type != 5 && p->waits < IOGPU::kMaxEventOps) {
+							p->wait[p->waits].event = e;
+							p->wait[p->waits++].value = value;
+						} else if (type == 5 && p->signals < IOGPU::kMaxEventOps) {
+							p->signal[p->signals].event = e;
+							p->signal[p->signals++].value = value;
+						} else {
+							e->release();
+						}
+					} else if ((type == 3 || type == 4 || type == 0xb || type == 0xd) && size >= 0x18) {
 						uint32_t port = *(const uint32_t *)(kcmd + c + 8);
 						uint64_t value = *(const uint64_t *)(kcmd + c + 0x10);
 						IOSurfaceSharedEvent *e = IOSurfaceSharedEvent::fromPortName(fTask, port);
