@@ -269,6 +269,7 @@ swapEventsDone(struct swap_events * ev)
 }
 
 #define kFBNotifyVSync          5
+static uint32_t gVSyncSent, gVSyncDropped, gVSyncClients;      /* (11-30) for the stats line */
 /* (11-27) notification types (IOMobileFramebufferEnable*Notifications): 0 hot plug, 1 power, 3 frame info, 4 CRC,
  * 5 vsync, 6 need swap, 9 DCP reset request, 11 genlock error -- 8 refused backboardd's type 9 */
 #define kFBNotifyTypes          16
@@ -2991,6 +2992,17 @@ counted:
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
+		{
+			/* (11-30) the vsync told to the window server over the same time: sent, dropped on a full queue, and
+			 * how many clients have it on (CoreAnimation's display link runs on it: no vsync, no paced frames) */
+			uint32_t sent = __atomic_exchange_n(&gVSyncSent, 0, __ATOMIC_RELAXED), dropped = __atomic_exchange_n(&gVSyncDropped, 0, __ATOMIC_RELAXED);
+			/* (iOS 27's window server asks for none: its CADisplayTimer is phase-locked by the frame info's
+			 * Presentation_time instead -- "frame info" above -- so 0 clients here is not "no vsync") */
+			if (gVSyncClients != 0 || sent != 0) {
+				IOLog("MiniIOMobileFramebuffer: vsync notifications (iOS 16's pacing) told %u times (%llu a second), %u dropped, "
+				    "%u client(s)\n", sent, (uint64_t)sent * NSEC_PER_SEC / nanos, dropped, gVSyncClients);
+			}
+		}
 		fStatScans = fStatScansMissed = 0;
 		if (fBeamIntf != 0) {
 			char shares[8 * 24] = "";
@@ -3329,6 +3341,9 @@ IOMobileFramebufferUserClient::vsync(void)
 	IOLockLock(fLock);
 	now = fVSyncTime;
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
+		if (fVSyncRunning) {
+			__atomic_sub_fetch(&gVSyncClients, 1, __ATOMIC_RELAXED);
+		}
 		fVSyncRunning = false;
 	} else {
 		fVSyncCount++;
@@ -3346,6 +3361,7 @@ IOMobileFramebufferUserClient::vsync(void)
 		 * (the send does not wait: a full queue drops the message)
 		 */
 		IOReturn sent = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+		__atomic_add_fetch(sent == kIOReturnSuccess ? &gVSyncSent : &gVSyncDropped, 1, __ATOMIC_RELAXED);
 		if (gTouchLat) {
 			/* "tl: y COUNT due US at US SENT": the refresh told to the window server, when it was due, when it went, and
 			 * whether it went (0) or was dropped on a full queue -- for the window server's idle gaps (tools/frames.py) */
@@ -3613,6 +3629,7 @@ IOMobileFramebufferUserClient::dispatchMethod(uint32_t selector, IOExternalMetho
 		fRefcons[in[2]] = in[1];
 		if (in[2] == kFBNotifyVSync && in[0] != 0 && !fVSyncRunning && !fClosed) {
 			fVSyncRunning = true;
+			__atomic_add_fetch(&gVSyncClients, 1, __ATOMIC_RELAXED);
 			armVSync();
 		}
 		IOLockUnlock(fLock);
