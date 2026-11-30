@@ -635,6 +635,28 @@ hakios_scanout_take(uint32_t width, uint32_t height, uint32_t row_bytes, uint64_
 	for (uint64_t at = bottomAt; at + 4 <= end; at += 4) {
 		gZCBottomMap[slot][(at - gZCBottomFrom) / 4] = 0;
 	}
+	/*
+	 * (11-30) the picture area cleared too, once a slot is handed out: it holds whatever that RAM last held (an earlier
+	 * boot's frames -- the tester's "white stripes" at the lock screen as the window server's first surfaces came up).
+	 * NOT through bzero_phys: the slots are outside the kernel's physical map (that boot-looped the phone,
+	 * fragile-mem-zones.md). A mapping of its own, write-combined, words stored (no DC ZVA), given back after.
+	 */
+	{
+		const uint64_t clearBytes = (uint64_t) height * row_bytes;
+		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(gZCPhys[slot] + picture, clearBytes, kIODirectionInOut);
+		IOMemoryMap *map = md != NULL ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+		if (map != NULL) {
+			volatile uint64_t *w = (volatile uint64_t *) map->getVirtualAddress();
+			for (uint64_t i = 0; i < clearBytes / 8; i++) {
+				w[i] = 0;
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+		} else {
+			IOLog("MiniIOMobileFramebuffer: zero copy: slot %d's picture could not be mapped to clear it\n", slot);
+		}
+		OSSafeReleaseNULL(map);
+		OSSafeReleaseNULL(md);
+	}
 	gZCBase[slot] = gZCPhys[slot] + base;
 	*phys = gZCPhys[slot] + picture;
 	*bytes = gZCSize - picture;
