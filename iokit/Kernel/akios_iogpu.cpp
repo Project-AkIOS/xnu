@@ -607,6 +607,7 @@ class IOGPUDeviceUserClient : public IOUserClient
 	static const IOExternalTrap sTraps[14];
 	IOReturn t_submit_command_buffer(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
 	IOReturn t_unsupported(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
+	IOReturn t_check_background_app_role(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
 	/* (11-30) resource groups (MTLResidencySet): their members' bookkeeping asks nothing of the GPU here */
 	bool isGroup(uint64_t id);
 	IOReturn t_group_resources(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
@@ -1791,7 +1792,7 @@ const IOExternalTrap IOGPUDeviceUserClient::sTraps[14] = {
 	T(t_unsupported),               /* 10 wait_shared_event */
 	T(t_unsupported),               /* 11 signal_mtl_event */
 	T(t_unsupported),               /* 12 wait_mtl_event */
-	T(t_unsupported),               /* 13 check_background_app_role */
+	T(t_check_background_app_role), /* 13 check_background_app_role */
 };
 #undef T
 
@@ -1850,6 +1851,33 @@ IOGPUDeviceUserClient::s_group_resources(OSObject *target, void *reference, IOEx
 		return kIOReturnBadArgument;
 	}
 	return me->isGroup(args->scalarInput[0]) ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
+/*
+ * (12-01) Trap 13 (a command queue's id, or 0 for the device): may this client use the GPU while its app is in the
+ * background? IOGPUCommandQueueSupportsBackgroundAppRole -> -[IOGPUMetalDevice supportsBackgroundAppRole] is YES on
+ * success. This GPU is never taken from a background task (no denial is implemented), so the answer is yes for every
+ * client that is not GPU-denied. It was "unsupported": RenderBox then returned null images to "background" processes
+ * whose queue has background priority 3 (make_image_provider: "RBDevice: returning null image") -- SpringBoard's
+ * lock-screen clock was never drawn.
+ */
+IOReturn
+IOGPUDeviceUserClient::t_check_background_app_role(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6)
+{
+	const uint64_t queue = (uint64_t)(uintptr_t)p1;
+	static int said;
+
+	if (queue != 0 && (queue > kMaxQueues || !fQueues[queue - 1].used)) {
+		return kIOReturnBadArgument;
+	}
+	if (said < 6) {
+		char who[32] = "?";
+
+		said++;
+		proc_selfname(who, sizeof(who));
+		IOLog("IOGPU: background app role asked by %s (queue %llu): %s\n", who, queue, task_is_gpu_denied(fTask) ? "denied" : "yes");
+	}
+	return task_is_gpu_denied(fTask) ? kIOReturnNotPermitted : kIOReturnSuccess;
 }
 
 IOReturn
