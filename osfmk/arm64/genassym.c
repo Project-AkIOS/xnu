@@ -174,6 +174,7 @@ main(int     argc,
 	DECLARE("SCHED_HYGIENE_MARKER", SCHED_HYGIENE_MARKER);
 #endif
 	DECLARE("ACT_CPUDATAP", offsetof(struct thread, machine.CpuDatap));
+	DECLARE("CPU_BASE_TIMEBASE", offsetof(cpu_data_t, cpu_base_timebase));   /* (12-01) the fast clock traps, locore.s */
 #if HAVE_MACHINE_THREAD_MATRIX_STATE
 	DECLARE("HAVE_MACHINE_THREAD_MATRIX_STATE", 1);
 #endif

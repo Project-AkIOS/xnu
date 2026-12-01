@@ -979,13 +979,65 @@ el1_sp1_serror_vector_long:
 	mov		sp, x1
 .endmacro
 
+/*
+ * (12-01) THE CLOCK TRAPS, ANSWERED HERE. Where the timebase is scaled (the Pixel 8a's 24.576 MHz counter read as Apple's
+ * 24 MHz: machine_routines.c), user space cannot read the counter itself: every mach_absolute_time() and
+ * mach_continuous_time() of a program is a trap (MACH_ARM_TRAP_ABSTIME -3, CONTTIME -4). Through the whole entry (the
+ * user state saved, the kernel stack, the time accounting, sleh_synchronous, the ASTs, all of it back) one read cost
+ * ~900 ns, and iOS reads the clock all the time: a third of the window server's render thread's running time during a
+ * swipe was these traps. Here: the counter read and scaled, x0 set, back -- nothing saved but four registers, on the
+ * exception stack. What ml_get_timebase() gives (the scaled counter + the processor's base), and for the continuous
+ * clock + mach_absolutetime_asleep. The flags are the kernel's to use (the program's are in SPSR_EL1); an exception
+ * entry orders the counter read. Anything that is not one of the two traps goes the usual way, registers as they came.
+ */
 el0_synchronous_vector_64_long:
+	cmn		w16, #3								// MACH_ARM_TRAP_ABSTIME?
+	b.eq	Lel0_sync_fast_time
+	cmn		w16, #4								// MACH_ARM_TRAP_CONTTIME?
+	b.eq	Lel0_sync_fast_time
+Lel0_sync_usual:
 	EL0_64_VECTOR	sync
 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
 	add		x1, x1, EXT(fleh_synchronous)@pageoff
 	mov		x2, #(FLEH_DISPATCH64_OPTION_SYNC_EXCEPTION)
 	b		fleh_dispatch64
+
+Lel0_sync_fast_time:
+	stp		x1, x2, [sp, #-32]!
+	stp		x3, x4, [sp, #16]
+	mrs		x1, ESR_EL1
+	lsr		x1, x1, #26							// the exception class
+	cmp		x1, #0x15							// a system call from 64-bit code?
+	b.ne	Lel0_sync_fast_time_not
+	mrs		x1, TPIDR_EL1
+	ldr		x1, [x1, ACT_CPUDATAP]
+	ldr		x1, [x1, CPU_BASE_TIMEBASE]
+	mrs		x0, CNTVCT_EL0
+	adrp	x2, EXT(ml_timebase_scale_num)@page
+	ldr		w2, [x2, EXT(ml_timebase_scale_num)@pageoff]
+	adrp	x3, EXT(ml_timebase_scale_den)@page
+	ldr		w3, [x3, EXT(ml_timebase_scale_den)@pageoff]
+	udiv	x4, x0, x3							// counter / den
+	msub	x0, x4, x3, x0						// counter % den
+	mul		x4, x4, x2
+	mul		x0, x0, x2
+	udiv	x0, x0, x3
+	add		x0, x0, x4							// counter / den * num + counter % den * num / den
+	add		x0, x0, x1							// + the processor's base
+	cmn		w16, #4
+	b.ne	1f
+	adrp	x1, EXT(mach_absolutetime_asleep)@page
+	ldr		x1, [x1, EXT(mach_absolutetime_asleep)@pageoff]
+	add		x0, x0, x1
+1:
+	ldp		x3, x4, [sp, #16]
+	ldp		x1, x2, [sp], #32
+	ERET_NO_STRAIGHT_LINE_SPECULATION
+Lel0_sync_fast_time_not:
+	ldp		x3, x4, [sp, #16]
+	ldp		x1, x2, [sp], #32
+	b		Lel0_sync_usual
 
 el0_irq_vector_64_long:
 	EL0_64_VECTOR	irq
