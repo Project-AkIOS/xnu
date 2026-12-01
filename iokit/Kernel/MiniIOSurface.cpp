@@ -944,11 +944,27 @@ MiniIOSurfaceDisplayUse(MiniIOSurface * s, int delta)
 		return;
 	}
 	IOLockLock(gSurfaceLock);
+	if (delta > 0 || s->displayUse >= (uint32_t) -delta) {
+		s->displayUse += delta;
+	}
 	if (delta > 0 || s->useCount[0] >= (uint32_t) -delta) {
 		s->useCount[0] += delta;
 		s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
 	}
 	IOLockUnlock(gSurfaceLock);
+}
+
+bool
+MiniIOSurfaceOnDisplay(uint32_t sid)
+{
+	MiniIOSurface * s = MiniIOSurfaceCopy(sid);
+	bool on = false;
+
+	if (s != NULL) {
+		on = s->displayUse != 0;
+		MiniIOSurfaceDrop(s);
+	}
+	return on;
 }
 
 MiniIOSurface *

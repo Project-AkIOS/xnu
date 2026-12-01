@@ -2211,7 +2211,7 @@ IOMobileFramebuffer::reportFrameTimes(void)
  * not for one never handed over -- one frame in flight with two surfaces: 69 fps. fb_swapwait=1 for it; by default the
  * GPU service holds a command buffer for the surface on the panel instead (kHakiosSurfaceBusy), SwapWait at once.
  */
-static TUNABLE(uint32_t, gSwapWaitOn, "fb_swapwait", 4);   /* (4 since 11-11: polls done once RETIRED -- see swapPoll --,
+static TUNABLE(uint32_t, gSwapWaitOn, "fb_swapwait", 5);   /* (5 since 12-01: done once a later swap is handed over -- see swapPoll; 4 since 11-11: polls done once RETIRED -- see swapPoll --,
                                                              * CoreAnimation then triple buffers; 2: until the switch to it is
                                                              * set up, not done -- see show()) */
 
@@ -2290,7 +2290,7 @@ IOMobileFramebuffer::swapPoll(uint32_t id, uint32_t flags)
 	 * surface the panel still read (the GPU's submission gate then held it, ~3 ms a frame in the tester's use). Done
 	 * later, it finds no surface free and makes a THIRD (allocate_buffer has no cap) -- triple buffering.
 	 */
-	if (gSwapWaitOn == 4 && (flags & 0x80000000u)) {
+	if (gSwapWaitOn >= 4 && (flags & 0x80000000u)) {
 		uint64_t settled;
 
 		done = (int32_t) (fSwapScannedID - id) > 0;
@@ -2318,6 +2318,16 @@ IOMobileFramebuffer::swapPoll(uint32_t id, uint32_t flags)
 			}
 		}
 	}
+	/*
+	 * fb_swapwait=5 (12-01): a swap is done as soon as a LATER one has been handed over -- its surface will leave the
+	 * panel at that one's flip, and until then IOGPU's gate (akios_iogpu.cpp: waitsMet) keeps the GPU from drawing
+	 * into it. With "done once retired" (4) CoreAnimation started a frame only when the frame before was on the panel:
+	 * render, GPU and flip in a row, ~25 ms a frame with the GPU 12 % busy (touch_lat, 12-01). Now it renders the next
+	 * frame while the last is on its way.
+	 */
+	if (gSwapWaitOn == 5 && (flags & 0x80000000u) && !done) {
+		done = (int32_t) (fSwapPresentedID - id) > 0;
+	}
 	gSwapPollsBusy += !done;
 	IOLockUnlock(fSwapLock);
 	return done ? kIOReturnSuccess : kIOReturnBusy;
@@ -2328,7 +2338,7 @@ IOMobileFramebuffer::swapWait(uint32_t id, uint32_t flags)
 {
 	AbsoluteTime deadline;
 
-	if ((gSwapWaitOn == 3 || gSwapWaitOn == 4) && id != 0) {
+	if (gSwapWaitOn >= 3 && id != 0) {
 		return swapPoll(id, flags);
 	}
 	if (!gSwapWaitOn || id == 0) {
@@ -3600,14 +3610,19 @@ IOMobileFramebufferUserClient::dispatchMethod(uint32_t selector, IOExternalMetho
 		return kIOReturnSuccess;
 
 	case kFBMethodSwapWait:                         /* until that swap is on the panel (swapWait) */
-		if (gTouchLat) {
-			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
-			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+		{
+			const uint64_t asked = mach_absolute_time();
+			IOReturn answer = args->scalarInputCount > 0 ? fOwner->swapWait((uint32_t) in[0],
+			    args->scalarInputCount > 1 ? (uint32_t) in[1] : 0) : kIOReturnSuccess;
+
+			if (gTouchLat) {
+				/* (12-01: with the answer -- 0 done, else busy -- and when it was given) */
+				hakios_tl("tl: w %llu f%llx %s at %llu to %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
+				    args->scalarInputCount > 1 ? in[1] : 0, answer == kIOReturnSuccess ? "done" : "busy", micros(asked),
+				    micros(mach_absolute_time()));
+			}
+			return answer;
 		}
-		if (args->scalarInputCount > 0) {
-			return fOwner->swapWait((uint32_t) in[0], args->scalarInputCount > 1 ? (uint32_t) in[1] : 0);
-		}
-		return kIOReturnSuccess;
 	case kFBMethodRequestPowerChange:               /* in: 0 the display off, else on (backboardd: lock, wake, auto-lock) */
 		if (args->scalarInputCount > 0) {
 			char who[32] = "?";

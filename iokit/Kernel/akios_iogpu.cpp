@@ -134,12 +134,37 @@ heldBack(struct IOGPU::pending *list, struct IOGPU::pending *p)
 	return false;
 }
 
+/*
+ * (12-01) THE DISPLAY'S GATE: a command buffer that writes a surface the panel shows (or may still read) does not go
+ * to the GPU until the panel has left it -- drawn at once, the frame on the panel would be seen half drawn. 50 ms at
+ * the most (a surface nothing replaces stays on the panel for good: then it is drawn, as before). With it the
+ * framebuffer may call a swap done as soon as a later one is handed over (fb_swapwait=5), which lets CoreAnimation
+ * draw its next frame while the one before is still on its way to the panel.
+ */
+static uint64_t gGateHeld, gGateGaveUp;
+static TUNABLE(uint32_t, gDisplayGate, "iogpu_gate", 1);
+
 static bool
 waitsMet(struct IOGPU::pending *p)
 {
 	for (uint32_t i = 0; i < p->waits; i++) {
 		if (p->wait[i].event->value() < p->wait[i].value) {
 			return false;
+		}
+	}
+	if (gDisplayGate && p->busySurfaces != 0) {
+		for (uint32_t i = 0; i < p->busySurfaces && i < 16; i++) {
+			if (MiniIOSurfaceOnDisplay(p->busySurface[i])) {
+				if (IOGPU::nowNs() - p->startNs < 50 * NSEC_PER_MSEC) {
+					if (!p->gated) {
+						p->gated = true;
+						gGateHeld++;
+					}
+					return false;
+				}
+				gGateGaveUp++;
+				break;
+			}
 		}
 	}
 	return true;
@@ -194,6 +219,7 @@ IOGPU::completeReached(bool all)
 				pp = &p->next;
 				continue;
 			}
+			p->gpuNs = nowNs();
 			if (p->length != 0) {
 				p->seqno = submitToHardwareQueue(p->hq, p->stream, p->length);
 				if (p->seqno == 0) {
@@ -235,6 +261,41 @@ IOGPU::completeReached(bool all)
 			}
 		}
 		notify(p->nq, p->token, p->startNs, nowNs(), status);
+		{
+			/*
+			 * (12-01) WHERE A COMMAND BUFFER'S TIME GOES, every 5 s while buffers complete: how long they were held
+			 * back before the GPU's queue (events waited for, the queue's order), how long from there to "done"
+			 * (the GPU and the notice of it), the worst of each; and the share of the time some buffer was out on
+			 * the GPU. Boot-arg iogpu_stats=0: quiet.
+			 */
+			static uint64_t n, held, out, heldMax, outMax, since, busyFrom, busy;
+			static uint32_t outNow;
+			static int on = -1;
+			const uint64_t now = nowNs(), g = p->gpuNs != 0 ? p->gpuNs : now;
+
+			if (on < 0) {
+				uint32_t v = 1;
+				PE_parse_boot_argn("iogpu_stats", &v, sizeof(v));
+				on = v != 0;
+			}
+			n++;
+			held += g - p->startNs;
+			out += now - g;
+			heldMax = MAX(heldMax, g - p->startNs);
+			outMax = MAX(outMax, now - g);
+			if (since == 0) {
+				since = now;
+			}
+			if (on && now - since >= 5 * NSEC_PER_SEC) {
+				IOLog("IOGPU: %llu command buffers in %llu ms: held back %llu us each (worst %llu), then %llu us to done "
+				    "(worst %llu); %llu held for a surface on the panel so far, %llu of them drawn after 50 ms anyway\n", n,
+				    (now - since) / NSEC_PER_MSEC, held / n / 1000, heldMax / 1000, out / n / 1000, outMax / 1000, gGateHeld,
+				    gGateGaveUp);
+				n = held = out = heldMax = outMax = 0;
+				since = now;
+			}
+			(void)busyFrom; (void)busy; (void)outNow;
+		}
 		*pp = p->next;
 		releasePending(p);
 	}

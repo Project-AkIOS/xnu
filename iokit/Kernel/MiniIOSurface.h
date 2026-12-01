@@ -130,6 +130,7 @@ public:
 	task_t                          clientTask;     /* whose memory it is (not held: only compared) */
 	mach_vm_address_t               clientAddress;  /* ... and where it is there */
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
+	uint32_t                        displayUse;     /* (12-01) the display's own uses alone (MiniIOSurfaceDisplayUse): on the panel, or may still be read */
 	uint32_t                        gpuImageOffset; /* (12-01) > 0: the GPU's RGBA8 image of a two-plane 4:4:4 surface, from the pixels' start */
 	int                             scanoutSlot;    /* > 0: its pixels are a scan-out slot's (MiniIOMobileFramebuffer, fb_zc=1) */
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none) */
@@ -199,6 +200,8 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
  * next frame into another surface (11-10: without it frames were drawn into the one being scanned out: torn frames).
  */
 void            MiniIOSurfaceDisplayUse(MiniIOSurface * surface, int delta);
+/* (12-01) is the surface of that id on the panel (or may the panel still read it)? */
+bool            MiniIOSurfaceOnDisplay(uint32_t sid);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
 
