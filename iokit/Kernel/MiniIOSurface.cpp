@@ -954,6 +954,26 @@ MiniIOSurfaceDisplayUse(MiniIOSurface * s, int delta)
 	IOLockUnlock(gSurfaceLock);
 }
 
+extern "C" void clean_dcache(vm_offset_t addr, unsigned count, int phys);
+
+uint32_t
+MiniIOSurfaceCleanForGPU(MiniIOSurface * s)
+{
+	/* (a scan-out slot's memory is the device's, write-combined: nothing is cached) */
+	if (s == NULL || s->scanoutSlot > 0 || s->kpixels == NULL) {
+		return 0;
+	}
+	const uint32_t seed = s->shared()->seed;
+	if (seed == s->cleanSeed) {
+		return 0;
+	}
+	s->cleanSeed = seed;
+	/* (the planes; the GPU's own image after them is the GPU's to write) */
+	const uint32_t bytes = s->gpuImageOffset != 0 ? s->gpuImageOffset : s->info.allocSize;
+	clean_dcache((vm_offset_t) s->kpixels, bytes, FALSE);
+	return bytes;
+}
+
 bool
 MiniIOSurfaceOnDisplay(uint32_t sid)
 {

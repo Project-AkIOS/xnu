@@ -141,7 +141,30 @@ heldBack(struct IOGPU::pending *list, struct IOGPU::pending *p)
  * framebuffer may call a swap done as soon as a later one is handed over (fb_swapwait=5), which lets CoreAnimation
  * draw its next frame while the one before is still on its way to the panel.
  */
-static uint64_t gGateHeld, gGateGaveUp;
+static uint64_t gGateHeld, gGateGaveUp, gGateLooked, gGateNoSurfaces;
+static uint64_t gSurfaceCleans, gSurfaceCleanBytes;
+static uint64_t gClientCleans, gClientCleanBytes;       /* (12-01) client memory written back for the GPU */
+static TUNABLE(uint32_t, gCleanClient, "iogpu_cleanclient", 1);
+extern "C" void clean_dcache(vm_offset_t addr, unsigned count, int phys);
+
+/* the pages of MD written back to memory (cleaned, not invalidated: the processors keep their copies) */
+static void
+cleanClientForGPU(IOMemoryDescriptor *md, uint64_t len)
+{
+	for (uint64_t off = 0; off < len;) {
+		IOByteCount piece = 0;
+		addr64_t phys = md->getPhysicalSegment(off, &piece, kIOMemoryMapperNone);
+
+		if (phys == 0 || piece == 0) {
+			break;
+		}
+		if (piece > len - off) {
+			piece = len - off;
+		}
+		clean_dcache((vm_offset_t)phys, (unsigned)piece, TRUE);
+		off += piece;
+	}
+}     /* (12-01) surfaces written back for the GPU (resourceSegments) */
 static TUNABLE(uint32_t, gDisplayGate, "iogpu_gate", 1);
 
 static bool
@@ -151,6 +174,10 @@ waitsMet(struct IOGPU::pending *p)
 		if (p->wait[i].event->value() < p->wait[i].value) {
 			return false;
 		}
+	}
+	if (!p->gateCounted) {
+		p->gateCounted = true;
+		if (p->busySurfaces != 0) gGateLooked++; else gGateNoSurfaces++;
 	}
 	if (gDisplayGate && p->busySurfaces != 0) {
 		for (uint32_t i = 0; i < p->busySurfaces && i < 16; i++) {
@@ -288,9 +315,11 @@ IOGPU::completeReached(bool all)
 			}
 			if (on && now - since >= 5 * NSEC_PER_SEC) {
 				IOLog("IOGPU: %llu command buffers in %llu ms: held back %llu us each (worst %llu), then %llu us to done "
-				    "(worst %llu); %llu held for a surface on the panel so far, %llu of them drawn after 50 ms anyway\n", n,
-				    (now - since) / NSEC_PER_MSEC, held / n / 1000, heldMax / 1000, out / n / 1000, outMax / 1000, gGateHeld,
-				    gGateGaveUp);
+				    "(worst %llu); so far %llu buffers wrote surfaces (%llu none), %llu held for one on the panel, %llu of them "
+				    "drawn after 50 ms anyway; %llu surfaces written back for the GPU (%llu MB), client memory %llu times (%llu MB)\n", n,
+				    (now - since) / NSEC_PER_MSEC, held / n / 1000, heldMax / 1000, out / n / 1000, outMax / 1000, gGateLooked,
+				    gGateNoSurfaces, gGateHeld, gGateGaveUp, gSurfaceCleans, gSurfaceCleanBytes >> 20, gClientCleans,
+				    gClientCleanBytes >> 20);
 				n = held = out = heldMax = outMax = 0;
 				since = now;
 			}
@@ -2667,6 +2696,29 @@ IOGPUDeviceUserClient::resourceSegments(const uint8_t *list, uint32_t size, stru
 					IOLockUnlock(fLock);
 				}
 
+				/*
+				 * (12-01) THE CLIENT'S OWN MEMORY (kind 0x80: a no-copy buffer -- CoreAnimation's layer bitmaps over
+				 * shared memory, drawn by the processors of another process): written back from the caches to memory
+				 * each time a command buffer names it. It never was ("kept clean at submission, later"): the GPU read
+				 * a bitmap just redrawn with what memory held before in places -- thin lines for a frame where
+				 * something updated (the tester, 11-30 / 12-01; the screen recording reads through the caches and
+				 * shows none).
+				 */
+				if (ids[k] >= 1 && ids[k] <= fResourceCount && (r = fResources[ids[k] - 1]) != NULL &&
+				    r->kind == kIOGPUResourceClient && r->memory != NULL && gCleanClient) {
+					cleanClientForGPU(r->memory, r->gpuLength);
+					gClientCleans++;
+					gClientCleanBytes += r->gpuLength;
+				}
+				/* (12-01) a surface the buffer uses: what a processor has drawn into it since, written back to memory */
+				if (ids[k] >= 1 && ids[k] <= fResourceCount && (r = fResources[ids[k] - 1]) != NULL && r->surface != NULL) {
+					const uint32_t cleaned = MiniIOSurfaceCleanForGPU(r->surface);
+
+					if (cleaned != 0) {
+						gSurfaceCleans++;
+						gSurfaceCleanBytes += cleaned;
+					}
+				}
 				if (!(usage[k] & 2) || ids[k] < 1 || ids[k] > fResourceCount || (r = fResources[ids[k] - 1]) == NULL ||
 				    r->surface == NULL) {
 					continue;

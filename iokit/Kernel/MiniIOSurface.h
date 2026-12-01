@@ -130,6 +130,7 @@ public:
 	task_t                          clientTask;     /* whose memory it is (not held: only compared) */
 	mach_vm_address_t               clientAddress;  /* ... and where it is there */
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
+	uint32_t                        cleanSeed;      /* (12-01) the seed its pixels were last written back to memory at (MiniIOSurfaceCleanForGPU) */
 	uint32_t                        displayUse;     /* (12-01) the display's own uses alone (MiniIOSurfaceDisplayUse): on the panel, or may still be read */
 	uint32_t                        gpuImageOffset; /* (12-01) > 0: the GPU's RGBA8 image of a two-plane 4:4:4 surface, from the pixels' start */
 	int                             scanoutSlot;    /* > 0: its pixels are a scan-out slot's (MiniIOMobileFramebuffer, fb_zc=1) */
@@ -200,6 +201,13 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
  * next frame into another surface (11-10: without it frames were drawn into the one being scanned out: torn frames).
  */
 void            MiniIOSurfaceDisplayUse(MiniIOSurface * surface, int delta);
+/*
+ * (12-01) The surface's pixels written back from the processors' caches to memory, if a client has written them since
+ * the last time (the seed): the GPU does not see the caches, and sampled a surface the processor had just drawn --
+ * a layer's backing store, an icon redrawn -- with what memory held before in places (thin lines for a frame).
+ * Returns the bytes cleaned (0: nothing new).
+ */
+uint32_t        MiniIOSurfaceCleanForGPU(MiniIOSurface * surface);
 /* (12-01) is the surface of that id on the panel (or may the panel still read it)? */
 bool            MiniIOSurfaceOnDisplay(uint32_t sid);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

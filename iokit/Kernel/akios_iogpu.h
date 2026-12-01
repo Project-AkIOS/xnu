@@ -79,6 +79,7 @@ public:
 		uint32_t length;
 		uint64_t token;                 /* the "completed" block, echoed back */
 		uint64_t startNs;
+		bool gateCounted;
 		bool gated;                     /* (12-01) held for a surface on the panel, counted once */
 		uint64_t gpuNs;                 /* (12-01) when it went to the GPU (0: not yet), for the statistics */
 		uint64_t number;                /* the client's submission number (deferred frees wait for it) */
