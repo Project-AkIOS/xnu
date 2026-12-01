@@ -722,6 +722,22 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 	if (wrapped == NULL) {
 		alloc = alignUp(alloc, (uint32_t) PAGE_SIZE);
+		/*
+		 * (12-01) THE GPU'S IMAGE of a two-plane surface whose planes are both of the surface's size (4:4:4 -- what
+		 * RenderBox draws widgets into as MTLPixelFormatRGB8_444_2P: Apple's GPU renders RGB into the two planes; the
+		 * Mali has no such target): an RGBA8 picture after the planes, rows of 64-byte multiples, in whole pages. The
+		 * Metal driver draws into it and samples it in every process (akios_iogpu.cpp: field 'AKGI'); the planes
+		 * themselves are not written by the GPU.
+		 */
+		if (planeCount == 2 && s->planes[0].width == width && s->planes[0].height == height && s->planes[1].width == width &&
+		    s->planes[1].height == height && s->planes[0].bytesPerElement == 1 && s->planes[1].bytesPerElement == 2) {
+			const uint64_t image = alignUp((uint64_t) alignUp(width * 4, 64) * height, (uint64_t) PAGE_SIZE);
+
+			if ((uint64_t) alloc + image <= MINISURF_MAX_ALLOC) {
+				s->gpuImageOffset = alloc;
+				alloc += (uint32_t) image;
+			}
+		}
 	} else {
 		/* (the memory is as big as its owner says, and not a byte of ours is added to it) */
 		alloc = dictNumber(props, "IOSurfaceAllocSize", (uint32_t) needed);

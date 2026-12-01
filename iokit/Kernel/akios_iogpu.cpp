@@ -1228,6 +1228,7 @@ struct IOGPUNewResourceOut {
 #define kIOGPUResourceClient    0x80
 #define kIOGPUResourceSurface   0x82
 #define kIOGPUResourceGroup     0x03
+#define kIOGPUFieldGPUImage     0x414b4749ULL   /* 'AKGI' in the surface resource's field (a40) */
 #define kIOGPUFlagZeroFill      0x40
 #define kIOGPUFlagPrivate       0x2000
 #define kIOGPUFlagGPURead       0x10
@@ -1507,6 +1508,14 @@ IOGPUDeviceUserClient::s_new_resource(OSObject *target, void *reference, IOExter
 		IOLockUnlock(me->fLock);
 		if (r->shared != NULL || ret != kIOReturnSuccess) {
 			offset = surface->info.offset + (surface->info.planeCount > 0 ? surface->planes[plane].offset : 0);
+			if (a.a40 == kIOGPUFieldGPUImage) {
+				/* (12-01) the GPU's own image of a two-plane surface (MiniIOSurface.cpp), asked for by the Metal driver */
+				if (surface->gpuImageOffset == 0) {
+					ret = kIOReturnUnsupported;
+					break;
+				}
+				offset = surface->info.offset + surface->gpuImageOffset;
+			}
 			out->residentSize = size;
 			break;
 		}
@@ -1532,6 +1541,13 @@ IOGPUDeviceUserClient::s_new_resource(OSObject *target, void *reference, IOExter
 		r->gpuBase = r->map->getAddress();
 		r->gpuLength = size;
 		offset = surface->info.offset + (surface->info.planeCount > 0 ? surface->planes[plane].offset : 0);
+		if (a.a40 == kIOGPUFieldGPUImage) {
+			if (surface->gpuImageOffset == 0) {
+				ret = kIOReturnUnsupported;
+				break;
+			}
+			offset = surface->info.offset + surface->gpuImageOffset;
+		}
 		out->residentSize = size;
 		{
 			static int shown;
