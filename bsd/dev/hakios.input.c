@@ -172,11 +172,43 @@ void (*hakios_touch_interaction)(void);
 /* the kernel's touch screen service (iokit/Kernel/AkitaTouchScreen.cpp, boot-arg hid_touch=1): each touch sample too */
 extern void akios_hid_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time);
 
+/*
+ * (12-01) MOVES AT THE DISPLAY'S RATE. The Pixel 8a's touch chip reports 240 times a second and every report went on
+ * to iOS; an iPhone's digitizer reports in step with its display. SpringBoard works through each one: at 240 a second
+ * (a fast back-and-forth swipe, the tester's) the home screen drew 9 frames a second and then stopped following the
+ * finger, at 120 a second 63-81 (touch_lat, 12-01). A finger's moves are passed on touch_hz times a second at most
+ * (boot-arg, default 120; 0: all of them); the ones between are dropped -- the next carries the newer place, and the
+ * chip goes on reporting a finger at rest. Downs and ups always go.
+ */
+static uint32_t touch_hz = 120;
+static uint64_t touch_move_at[16];
+static uint32_t touch_moves_dropped;
+
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
 	struct hakios_touch *t, copy;
+	static bool hz_read;
 
+	if (!hz_read) {
+		hz_read = true;
+		PE_parse_boot_argn("touch_hz", &touch_hz, sizeof(touch_hz));
+	}
+	if (touch_hz != 0 && finger < 16) {
+		uint64_t now = mach_absolute_time(), period;
+
+		/* (nine tenths of the period: a report that comes a little early in its own rhythm is not the extra one) */
+		nanoseconds_to_absolutetime(NSEC_PER_SEC / touch_hz * 9 / 10, &period);
+		if (type == HAKIOS_TOUCH_MOVE) {
+			if (now - touch_move_at[finger] < period) {
+				touch_moves_dropped++;
+				return;
+			}
+			touch_move_at[finger] = now;
+		} else if (type == HAKIOS_TOUCH_DOWN) {
+			touch_move_at[finger] = now;
+		}
+	}
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
